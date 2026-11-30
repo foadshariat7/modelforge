@@ -1,0 +1,56 @@
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+
+# Xcode
+DerivedData/
+build/
+Build/
+*.xcuserstate
+xcuserdata/
+*.xcuserdatad/
+*.ipa
+*.dSYM
+*.dSYM.zip
+
+# Swift Package Manager
+.build/
+.swiftpm/xcode/xcuserdata/
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+
+# Environment variables and secrets
+.env
+.env.*
+!.env.example
+Secrets.xcconfig
+secrets.json
+*.p12
+*.pem
+*.key
+*.mobileprovision
+
+# AI model weights
+*.safetensors
+*.gguf
+*.ckpt
+*.pth
+*.pt
+*.onnx
+
+# Generated media
+outputs/
+generated/
+downloads/
+
+# Logs and cache
+*.log
+.cache/

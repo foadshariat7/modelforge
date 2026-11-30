@@ -1,0 +1,129 @@
+{
+  "version": 1,
+  "note": "Approximate parameter counts from published model cards and diffusers configs. Used only when exact headers or file listings are unavailable, and to fill in text encoders/VAEs that single-file checkpoints leave out. Parameters are logical counts; bytes are derived from the chosen precision.",
+  "architectures": {
+    "sd15": [
+      { "name": "text_encoder", "role": "textEncoder", "parameters": 123060480 },
+      { "name": "vae", "role": "vae", "parameters": 83653863 }
+    ],
+    "sd2": [
+      { "name": "text_encoder", "role": "textEncoder", "parameters": 340387840 },
+      { "name": "vae", "role": "vae", "parameters": 83653863 }
+    ],
+    "sdxl": [
+      { "name": "text_encoder", "role": "textEncoder", "parameters": 123060480 },
+      { "name": "text_encoder_2", "role": "textEncoder", "parameters": 694659840 },
+      { "name": "vae", "role": "vae", "parameters": 83653863 }
+    ],
+    "sd3": [
+      { "name": "text_encoder", "role": "textEncoder", "parameters": 123650560 },
+      { "name": "text_encoder_2", "role": "textEncoder", "parameters": 694659840 },
+      { "name": "text_encoder_3", "role": "textEncoder", "parameters": 4762310656 },
+      { "name": "vae", "role": "vae", "parameters": 83819683 }
+    ],
+    "flux1": [
+      { "name": "text_encoder", "role": "textEncoder", "parameters": 123060480 },
+      { "name": "text_encoder_2", "role": "textEncoder", "parameters": 4762310656 },
+      { "name": "vae", "role": "vae", "parameters": 83819683 }
+    ],
+    "wan": [
+      { "name": "text_encoder", "role": "textEncoder", "parameters": 5680910336 },
+      { "name": "vae", "role": "vae", "parameters": 126892531 }
+    ],
+    "ltxVideo": [
+      { "name": "text_encoder", "role": "textEncoder", "parameters": 4762310656 },
+      { "name": "vae", "role": "vae", "parameters": 419000000 }
+    ],
+    "cogVideoX": [
+      { "name": "text_encoder", "role": "textEncoder", "parameters": 4762310656 },
+      { "name": "vae", "role": "vae", "parameters": 215570000 }
+    ],
+    "hunyuanVideo": [
+      { "name": "text_encoder", "role": "textEncoder", "parameters": 7500000000 },
+      { "name": "text_encoder_2", "role": "textEncoder", "parameters": 123060480 },
+      { "name": "vae", "role": "vae", "parameters": 245900000 }
+    ]
+  },
+  "models": {
+    "stable-diffusion-v1-5/stable-diffusion-v1-5": {
+      "architecture": "sd15",
+      "components": [{ "name": "unet", "role": "denoiser", "parameters": 859520964 }]
+    },
+    "stabilityai/stable-diffusion-xl-base-1.0": {
+      "architecture": "sdxl",
+      "components": [{ "name": "unet", "role": "denoiser", "parameters": 2567463684 }]
+    },
+    "black-forest-labs/FLUX.1-schnell": {
+      "architecture": "flux1",
+      "components": [{ "name": "transformer", "role": "denoiser", "parameters": 11901408320 }]
+    },
+    "black-forest-labs/FLUX.1-dev": {
+      "architecture": "flux1",
+      "components": [{ "name": "transformer", "role": "denoiser", "parameters": 11901408320 }]
+    },
+    "stabilityai/stable-diffusion-3.5-large": {
+      "architecture": "sd3",
+      "components": [{ "name": "transformer", "role": "denoiser", "parameters": 8056000000 }]
+    },
+    "stabilityai/stable-diffusion-3.5-medium": {
+      "architecture": "sd3",
+      "components": [{ "name": "transformer", "role": "denoiser", "parameters": 2470000000 }]
+    },
+    "Wan-AI/Wan2.1-T2V-1.3B-Diffusers": {
+      "architecture": "wan",
+      "components": [{ "name": "transformer", "role": "denoiser", "parameters": 1420000000 }]
+    },
+    "Wan-AI/Wan2.1-T2V-14B-Diffusers": {
+      "architecture": "wan",
+      "components": [{ "name": "transformer", "role": "denoiser", "parameters": 14000000000 }]
+    },
+    "Lightricks/LTX-Video": {
+      "architecture": "ltxVideo",
+      "components": [{ "name": "transformer", "role": "denoiser", "parameters": 1920000000 }]
+    },
+    "THUDM/CogVideoX-2b": {
+      "architecture": "cogVideoX",
+      "components": [{ "name": "transformer", "role": "denoiser", "parameters": 1690000000 }]
+    },
+    "THUDM/CogVideoX-5b": {
+      "architecture": "cogVideoX",
+      "components": [{ "name": "transformer", "role": "denoiser", "parameters": 5570000000 }]
+    },
+    "hunyuanvideo-community/HunyuanVideo": {
+      "architecture": "hunyuanVideo",
+      "components": [{ "name": "transformer", "role": "denoiser", "parameters": 12800000000 }]
+    },
+    "facebook/musicgen-small": {
+      "architecture": "musicGen",
+      "components": [
+        { "name": "decoder", "role": "denoiser", "parameters": 300000000 },
+        { "name": "text_encoder", "role": "textEncoder", "parameters": 109600000 },
+        { "name": "audio_encoder", "role": "audioCodec", "parameters": 60000000 }
+      ]
+    },
+    "facebook/musicgen-medium": {
+      "architecture": "musicGen",
+      "components": [
+        { "name": "decoder", "role": "denoiser", "parameters": 1500000000 },
+        { "name": "text_encoder", "role": "textEncoder", "parameters": 109600000 },
+        { "name": "audio_encoder", "role": "audioCodec", "parameters": 60000000 }
+      ]
+    },
+    "facebook/musicgen-large": {
+      "architecture": "musicGen",
+      "components": [
+        { "name": "decoder", "role": "denoiser", "parameters": 3300000000 },
+        { "name": "text_encoder", "role": "textEncoder", "parameters": 109600000 },
+        { "name": "audio_encoder", "role": "audioCodec", "parameters": 60000000 }
+      ]
+    },
+    "stabilityai/stable-audio-open-1.0": {
+      "architecture": "stableAudio",
+      "components": [
+        { "name": "transformer", "role": "denoiser", "parameters": 1060000000 },
+        { "name": "text_encoder", "role": "textEncoder", "parameters": 109600000 },
+        { "name": "vae", "role": "vae", "parameters": 157000000 }
+      ]
+    }
+  }
+}
