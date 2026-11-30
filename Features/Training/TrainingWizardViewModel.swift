@@ -65,7 +65,7 @@ final class TrainingWizardViewModel {
     // MARK: Base models
 
     var baseOptions: [BaseOption] {
-        let models = appState.library.models.compactMap(RunnableModel.init).filter { $0.mediaKind == .image && !$0.isLoRA }
+        let models = appState.library.models.compactMap(RunnableModel.init).filter { $0.mediaKind == .image && $0.isSelectableBaseModel }
         return models.map { model in
             var model = model
             model.architecture = TrainingService.effectiveArchitecture(of: model)

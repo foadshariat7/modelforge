@@ -39,6 +39,7 @@ struct ModelForgeApp: App {
                 appDelegate.training = appState.training
                 appDelegate.cloud = appState.cloud
                 appDelegate.workflowRunsSource = { [weak appState] in appState?.startedWorkflowRuns }
+                appState.refreshModelsInBackground()
             }
         }
         .defaultSize(width: 1280, height: 820)

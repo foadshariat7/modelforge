@@ -81,7 +81,7 @@ final class GenerationRecord {
         self.modelName = model.name
         self.architectureRaw = model.architecture.rawValue
         self.prompt = request.prompt
-        var stored = request.normalized(for: model.architecture)
+        var stored = request.normalized(for: model)
         stored.seed = result.seed
         stored.width = result.width
         stored.height = result.height

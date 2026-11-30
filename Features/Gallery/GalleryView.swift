@@ -255,6 +255,11 @@ struct GalleryDetailView: View {
                     Button("Reuse Settings") { GalleryCommands.reuse(record, appState: appState, navigate: navigate) }
                         .buttonStyle(.borderedProminent)
                         .disabled(request == nil && audio == nil && video == nil)
+                    if record.kind == .image {
+                        Button("Open as Workflow") { GalleryCommands.openAsWorkflow(record, appState: appState, navigate: navigate) }
+                            .disabled(!GalleryCommands.canOpenAsWorkflow(record, appState: appState))
+                            .help("Make a workflow that makes this picture again, to change it step by step.")
+                    }
                     Button("Export\u{2026}") { GalleryCommands.export([record]) }
                     Spacer()
                     Menu {
@@ -289,6 +294,15 @@ struct GalleryDetailView: View {
                     LabeledContent("Seed") { Text(String(record.seed)).monospacedDigit().textSelection(.enabled) }
                     if !request.loras.isEmpty {
                         LabeledContent("LoRAs", value: request.loras.map { "\($0.name) (\(String(format: "%.2f", $0.weight)))" }.joined(separator: ", "))
+                    }
+                    if let vae = request.vae {
+                        LabeledContent("VAE", value: vae.name)
+                    }
+                    if let embeddings = request.embeddings, !embeddings.isEmpty {
+                        LabeledContent("Embeddings", value: embeddings.map { "\($0.name) (\($0.token))" }.joined(separator: ", "))
+                    }
+                    if let control = request.control {
+                        LabeledContent("ControlNet", value: "\(control.name) (\(String(format: "%.2f", control.strength))\(control.detectEdges ? ", edges" : ""))")
                     }
                     if request.initImage != nil {
                         LabeledContent("Start image strength", value: "\(Int(request.strength * 100))%")

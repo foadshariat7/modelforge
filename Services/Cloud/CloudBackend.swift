@@ -133,7 +133,7 @@ final class CloudBackend: InferenceBackend {
                        onEvent: @escaping @MainActor (GenerationEvent) -> Void) async throws -> VideoGenerationResult {
         let options = try begin()
         let started = Date()
-        let request = request.normalized(for: model.architecture)
+        let request = request.normalized(for: model)
         if options.provider.style == .hosted {
             var hosted = HostedRequest(video: request)
             if let image = request.startImage { hosted.startImageDataURL = try Self.dataURL(for: image) }

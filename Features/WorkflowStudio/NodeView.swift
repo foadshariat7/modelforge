@@ -275,6 +275,16 @@ enum NodeSummary {
             return value("file")?.assetValue.map { URL(fileURLWithPath: $0.path).lastPathComponent } ?? "No file chosen"
         case BuiltInNodes.seed:
             return number("seed").map { "Seed \($0)" } ?? "Random each run"
+        case ImageNodes.sample:
+            // Unchanged steps and guidance follow the model's recommendations.
+            var parts: [String] = []
+            if let steps = node.parameters["steps"]?.numberValue { parts.append("\(Int(steps)) steps") }
+            if let denoise = value("denoise")?.numberValue, denoise < 1 { parts.append("denoise \(String(format: "%.2g", denoise))") }
+            return parts.isEmpty ? "Model\u{2019}s recommended settings" : parts.joined(separator: " \u{00B7} ")
+        case ImageNodes.loadVAE, ImageNodes.loadEmbedding, ImageNodes.applyControlNet:
+            let key = definition.id == ImageNodes.loadVAE ? "vae" : definition.id == ImageNodes.loadEmbedding ? "embedding" : "controlnet"
+            guard let id = value(key)?.stringValue, !id.isEmpty else { return "Nothing chosen" }
+            return modelName(id) ?? id
         case _ where WorkflowRequestBuilder.generationTypes.contains(definition.id):
             // Unchanged settings follow the model's recommendations, so only changed ones are listed.
             func set(_ id: String) -> String? { node.parameters[id]?.numberValue.map { $0.rounded() == $0 ? String(Int($0)) : String(format: "%.2g", $0) } }

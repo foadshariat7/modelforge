@@ -28,7 +28,7 @@ nonisolated enum ArchitectureDetector {
             ("stable-diffusion-2", .sd2), ("sd2", .sd2),
             ("hunyuanvideo", .hunyuanVideo), ("hunyuan-video", .hunyuanVideo),
             ("cogvideox", .cogVideoX),
-            ("ltx-2", .ltx2), ("ltx2", .ltx2), ("ltx-video", .ltxVideo), ("ltxv", .ltxVideo), ("ltx", .ltxVideo),
+            ("ltx-2", .ltx2), ("ltx2", .ltx2), ("ltx25", .ltx2), ("ltx-video", .ltxVideo), ("ltxv", .ltxVideo), ("ltx", .ltxVideo),
             ("wan2", .wan), ("wan-", .wan), ("wan_", .wan),
             ("musicgen", .musicGen),
             ("stable-audio", .stableAudio),

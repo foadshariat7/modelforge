@@ -18,6 +18,20 @@ final class GenerationQueue {
 
         var isWorkspace: Bool { self == .workspace }
         var workflowName: String? { if case .workflow(let name, _, _) = self { return name } else { return nil } }
+        var runID: UUID? { if case .workflow(_, let runID, _) = self { return runID } else { return nil } }
+    }
+
+    /// A workflow run that holds the engine for its fine-grained nodes (Phase 5): queued like a
+    /// job, then the engine is its own until it lets go. Its own coarse jobs still run meanwhile.
+    final class EngineHold {
+        let runID: UUID
+        let name: String
+        let createdAt = Date()
+        fileprivate var continuation: CheckedContinuation<Void, Error>?
+        init(runID: UUID, name: String) {
+            self.runID = runID
+            self.name = name
+        }
     }
 
     /// Where a finished job's result goes.
@@ -103,6 +117,10 @@ final class GenerationQueue {
     }
 
     private(set) var jobs: [Job] = []
+    /// The workflow run holding the engine, if any.
+    private(set) var activeHold: EngineHold?
+    /// Runs waiting for the engine, in order.
+    private(set) var waitingHolds: [EngineHold] = []
 
     @ObservationIgnored private let backend: any InferenceBackend
     /// Runs jobs whose target is `.cloud` (Optional Module B).
@@ -112,6 +130,8 @@ final class GenerationQueue {
     @ObservationIgnored private let outputDirectory: () -> URL
     @ObservationIgnored private let chipName: String
     @ObservationIgnored private var runner: Task<Void, Never>?
+    /// The runner waiting for new work while a hold is active.
+    @ObservationIgnored private var waiter: CheckedContinuation<Void, Never>?
     @ObservationIgnored private var idleUnload: Task<Void, Never>?
     @ObservationIgnored var calibrationURL: URL = CalibrationLog.defaultURL
     /// Tests shorten the idle-unload delay.
@@ -140,8 +160,14 @@ final class GenerationQueue {
     func activeCount(_ kind: GenerationRecord.Kind) -> Int {
         jobs.filter { $0.state.isActive && $0.kind == kind && $0.origin.isWorkspace }.count
     }
-    /// Jobs from running workflows that are queued or running.
-    var workflowActiveCount: Int { jobs.filter { $0.state.isActive && !$0.origin.isWorkspace }.count }
+    /// Jobs from running workflows that are queued or running, and runs holding or waiting for the engine.
+    var workflowActiveCount: Int {
+        let holds = waitingHolds.count + (activeHold == nil ? 0 : 1)
+        let heldRun = activeHold?.runID
+        return jobs.filter { $0.state.isActive && !$0.origin.isWorkspace && $0.origin.runID != heldRun }.count + holds
+    }
+    /// The workflow using the engine, for "Waiting for …" messages.
+    var engineHolderName: String? { activeHold?.name }
     /// The most recent finished job of a kind (to show failures).
     func lastFinished(_ kind: GenerationRecord.Kind) -> Job? { jobs.last { $0.kind == kind && !$0.state.isActive && $0.origin.isWorkspace } }
 
@@ -239,12 +265,69 @@ final class GenerationQueue {
         jobs.removeAll { !$0.state.isActive }
     }
 
+    // MARK: Holding the engine (Phase 5)
+
+    /// Waits until the engine is free, then holds it for the run. Throws `GenerationError.busy`
+    /// when training has the GPU, and `.cancelled` when `releaseEngine` is called while waiting.
+    func acquireEngine(runID: UUID, name: String) async throws {
+        if activeHold?.runID == runID { return }
+        let hold = EngineHold(runID: runID, name: name)
+        idleUnload?.cancel()
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            hold.continuation = continuation
+            waitingHolds.append(hold)
+            startIfNeeded()
+        }
+    }
+
+    /// Lets go of the engine (or stops waiting for it). Safe to call more than once.
+    func releaseEngine(runID: UUID) {
+        if let index = waitingHolds.firstIndex(where: { $0.runID == runID }) {
+            let hold = waitingHolds.remove(at: index)
+            hold.continuation?.resume(throwing: GenerationError.cancelled)
+            hold.continuation = nil
+        }
+        if activeHold?.runID == runID {
+            activeHold = nil
+            wake()
+        }
+    }
+
+    private func wake() {
+        let waiter = waiter
+        self.waiter = nil
+        waiter?.resume()
+    }
+
     // MARK: Running
 
     private func startIfNeeded() {
-        guard runner == nil else { return }
+        guard runner == nil else { wake(); return }
         runner = Task { [weak self] in
-            while let self, let job = self.jobs.first(where: { $0.state == .queued }) {
+            while let self {
+                if let hold = self.activeHold {
+                    // The engine belongs to that run: only its own jobs (coarse nodes) run.
+                    if let job = self.jobs.first(where: { $0.state == .queued && $0.origin.runID == hold.runID }) {
+                        await self.run(job)
+                        self.finish(job)
+                    } else {
+                        await withCheckedContinuation { self.waiter = $0 }
+                    }
+                    continue
+                }
+                let job = self.jobs.first(where: { $0.state == .queued })
+                if let hold = self.waitingHolds.first, job == nil || hold.createdAt <= job!.createdAt {
+                    self.waitingHolds.removeFirst()
+                    if let reason = self.blockedReason() {
+                        hold.continuation?.resume(throwing: GenerationError.busy(reason))
+                    } else {
+                        self.activeHold = hold
+                        hold.continuation?.resume()
+                    }
+                    hold.continuation = nil
+                    continue
+                }
+                guard let job else { break }
                 await self.run(job)
                 self.finish(job)
             }

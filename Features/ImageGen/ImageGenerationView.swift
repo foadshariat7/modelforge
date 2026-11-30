@@ -51,6 +51,7 @@ private struct ImageWorkspace: View {
 // MARK: - Toolbar
 
 private struct ImageToolbar: ToolbarContent {
+    @Environment(\.navigate) private var navigate
     @Environment(AppState.self) private var appState
     @Bindable var viewModel: ImageGenerationViewModel
 
@@ -68,16 +69,160 @@ private struct ImageToolbar: ToolbarContent {
                 }
                 .help("Show the file in Finder")
             }
-            Button { Task { await appState.imageBackend.unload() } } label: {
-                Label("Release Loaded Model", systemImage: "memorychip")
+            Button { viewModel.openAsWorkflow(); navigate(.workflows) } label: {
+                Label("Open as Workflow", systemImage: "point.3.connected.trianglepath.dotted")
+            }
+            .disabled(viewModel.selectedModel == nil)
+            .help("Make a workflow from these settings, to change the picture step by step in Workflow Studio.")
+            Button { Task { await appState.loadedModels.releaseAll() } } label: {
+                Label("Release Loaded Models", systemImage: "memorychip")
             }
             .disabled(appState.generationQueue.current != nil)
-            .help("Free the memory the loaded model uses. The next generation loads it again.")
+            .help("Free the memory loaded models use. The next generation loads its model again. My Mac lists what\u{2019}s loaded.")
         }
     }
 }
 
 // MARK: - Inspector
+
+/// A standalone VAE and textual-inversion embeddings (Phase 5).
+private struct AddOnsSection: View {
+    @Environment(\.navigate) private var navigate
+    @Bindable var viewModel: ImageGenerationViewModel
+    @Binding var expanded: Bool
+
+    var body: some View {
+        let embeddings = viewModel.request.embeddings ?? []
+        Section(isExpanded: $expanded) {
+            Picker("VAE", selection: Binding(get: { viewModel.request.vae?.id ?? "" }, set: { viewModel.setVAE($0.isEmpty ? nil : $0) })) {
+                Text("Built-in").tag("")
+                ForEach(viewModel.compatibleVAEs) { vae in Text(vae.name).tag(vae.id) }
+                if let vae = viewModel.request.vae, !viewModel.compatibleVAEs.contains(where: { $0.id == vae.id }) {
+                    Text(vae.name).tag(vae.id)
+                }
+            }
+            Text(viewModel.compatibleVAEs.isEmpty ? "No standalone VAEs for this model family are installed. The model\u{2019}s own VAE is used."
+                 : "Decodes the picture. Some VAEs give truer colors or finer detail than the built-in one.")
+                .font(.caption).foregroundStyle(.secondary)
+
+            ForEach(embeddings) { embedding in
+                HStack {
+                    VStack(alignment: .leading, spacing: 0) {
+                        Text(embedding.name).lineLimit(1).truncationMode(.middle)
+                        Text("Word: \(embedding.token)").font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+                    }
+                    Spacer()
+                    Button { viewModel.removeEmbedding(embedding.id) } label: { Image(systemName: "minus.circle") }
+                        .buttonStyle(.borderless).accessibilityLabel("Remove \(embedding.name)").help("Remove")
+                }
+            }
+            Menu("Add Embedding") {
+                if viewModel.compatibleEmbeddings.isEmpty {
+                    Text("No embeddings for this model family are installed")
+                }
+                ForEach(viewModel.compatibleEmbeddings) { embedding in
+                    Menu(embedding.name) {
+                        Button("Add to Prompt") { viewModel.addEmbedding(embedding, negative: false) }
+                        Button("Add to Avoid") { viewModel.addEmbedding(embedding, negative: true) }
+                    }
+                }
+                Divider()
+                Button("Find Embeddings in Discover\u{2026}") { navigate(.discover) }
+            }
+            Text("An embedding is brought in by its word in the prompt (or in what to avoid).").font(.caption).foregroundStyle(.secondary)
+        } header: {
+            let count = embeddings.count + (viewModel.request.vae == nil ? 0 : 1)
+            Text(count == 0 ? "VAE and embeddings" : "VAE and embeddings (\(count))")
+        }
+    }
+}
+
+/// A ControlNet and the picture that guides it (Phase 5).
+private struct GuideImageSection: View {
+    @Environment(\.navigate) private var navigate
+    @Bindable var viewModel: ImageGenerationViewModel
+    @Binding var expanded: Bool
+    @State private var showingImporter = false
+
+    var body: some View {
+        Section(isExpanded: $expanded) {
+            Picker("ControlNet", selection: Binding(get: { viewModel.selectedControlNetID ?? "" },
+                                                    set: { viewModel.setControlNet($0.isEmpty ? nil : $0) })) {
+                Text("None").tag("")
+                ForEach(viewModel.compatibleControlNets) { controlNet in Text(controlNet.name).tag(controlNet.id) }
+            }
+            if viewModel.compatibleControlNets.isEmpty {
+                Text("No ControlNets for this model family are installed. A Canny ControlNet follows the outlines of a guide picture.")
+                    .font(.caption).foregroundStyle(.secondary)
+                Button("Find ControlNets in Discover\u{2026}") { navigate(.discover) }.buttonStyle(.link).font(.caption)
+            }
+            if let image = viewModel.request.control?.image ?? viewModel.guideImage {
+                HStack(alignment: .top) {
+                    ThumbnailView(url: image, maxPixels: 160)
+                        .frame(width: 64, height: 64)
+                        .clipShape(RoundedRectangle(cornerRadius: StudioTokens.controlRadius))
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(image.lastPathComponent).lineLimit(1).truncationMode(.middle)
+                        HStack {
+                            Button("Replace\u{2026}") { showingImporter = true }
+                            Button("Remove") { viewModel.clearGuide() }
+                        }
+                        .buttonStyle(.borderless)
+                    }
+                }
+            } else {
+                Button("Choose Guide Image\u{2026}") { showingImporter = true }
+            }
+            if viewModel.request.control != nil {
+                Toggle("Find edges first (Canny)", isOn: Binding(get: { viewModel.request.control?.detectEdges ?? true },
+                                                                 set: { viewModel.request.control?.detectEdges = $0 }))
+                Text("On for Canny ControlNets with an ordinary picture. Off when the guide image is already an edge map.")
+                    .font(.caption).foregroundStyle(.secondary)
+                LabeledContent("Strength") {
+                    HStack {
+                        Slider(value: Binding(get: { viewModel.request.control?.strength ?? 1 }, set: { viewModel.request.control?.strength = $0 }),
+                               in: 0...2, step: 0.05).labelsHidden().accessibilityLabel("ControlNet strength")
+                        Text(String(format: "%.2f", viewModel.request.control?.strength ?? 1)).monospacedDigit().frame(width: 40, alignment: .trailing)
+                    }
+                }
+            }
+            if let problem = viewModel.guideProblem {
+                StatusNotice(text: problem, tone: .caution)
+            }
+        } header: {
+            Text(viewModel.request.control == nil ? "Guide image" : "Guide image (1)")
+        }
+        .fileImporter(isPresented: $showingImporter, allowedContentTypes: [.image]) { result in
+            if case .success(let url) = result {
+                let access = url.startAccessingSecurityScopedResource()
+                viewModel.setGuideImage(url)
+                if access { url.stopAccessingSecurityScopedResource() }
+            }
+        }
+        .dropDestination(for: URL.self) { urls, _ in
+            guard let url = urls.first else { return false }
+            viewModel.setGuideImage(url)
+            expanded = true
+            return true
+        }
+    }
+}
+
+/// "Loaded · 6.8 GB" or "Loads when you generate", under the model picker (Phase 5).
+private struct LoadedStatus: View {
+    let row: LoadedModels.Row?
+
+    var body: some View {
+        if let row {
+            Label("Loaded \u{00B7} \(ByteFormatting.string(row.object.bytes))", systemImage: "memorychip")
+                .font(.caption).foregroundStyle(.secondary)
+                .help("In memory now, so the next generation starts without loading.")
+        } else {
+            Label("Loads when you generate", systemImage: "memorychip")
+                .font(.caption).foregroundStyle(.tertiary)
+        }
+    }
+}
 
 private struct ImageInspector: View {
     @Environment(AppState.self) private var appState
@@ -88,6 +233,8 @@ private struct ImageInspector: View {
     @AppStorage("image.advancedExpanded") private var advancedExpanded = false
     @AppStorage("image.startImageExpanded") private var startImageExpanded = false
     @AppStorage("image.lorasExpanded") private var lorasExpanded = false
+    @AppStorage("image.addOnsExpanded") private var addOnsExpanded = false
+    @AppStorage("image.guideExpanded") private var guideExpanded = false
 
     var body: some View {
         Form {
@@ -104,6 +251,8 @@ private struct ImageInspector: View {
                     .labelsHidden()
                     ModelFacts(support: viewModel.support, estimate: viewModel.estimate, budget: appState.memoryBudget,
                                suggestion: viewModel.memorySuggestion, tier: viewModel.tier)
+                    LoadedStatus(row: appState.loadedModels.row(forModel: viewModel.selectedModelID))
+                        .task(id: appState.generationQueue.current == nil) { await appState.loadedModels.refresh() }
                 }
             }
 
@@ -218,6 +367,16 @@ private struct ImageInspector: View {
                 Text("Style or subject add-ons made for this model family.").font(.caption).foregroundStyle(.secondary)
             } header: {
                 Text(viewModel.request.loras.isEmpty ? "LoRAs" : "LoRAs (\(viewModel.request.loras.count))")
+            }
+
+            if viewModel.supportsAddOns {
+                AddOnsSection(viewModel: viewModel, expanded: $addOnsExpanded)
+            }
+            if viewModel.supportsControlNet {
+                GuideImageSection(viewModel: viewModel, expanded: $guideExpanded)
+            }
+            if let notice = viewModel.reuseNotice {
+                StatusNotice(text: notice, tone: .caution)
             }
 
             if appState.settings.cloudEnabled {

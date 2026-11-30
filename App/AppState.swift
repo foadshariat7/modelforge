@@ -18,6 +18,8 @@ final class AppState {
     let gallery: GalleryStore
     let generationQueue: GenerationQueue
     @ObservationIgnored let imageBackend: PyTorchBackend
+    /// Models the image engine holds in memory (Phase 5).
+    let loadedModels: LoadedModels
     /// Set by "Reuse Settings" in the Gallery; the Image workspace picks it up.
     var pendingImageReuse: (modelID: String, request: ImageGenerationRequest, recordID: UUID?)?
     /// Same for the Music workspace.
@@ -26,6 +28,8 @@ final class AppState {
     var pendingVideoReuse: (modelID: String, request: VideoGenerationRequest, recordID: UUID?)?
     /// "Animate in Video" from the Gallery: a picture to start a video from.
     var pendingVideoStartImage: (url: URL, prompt: String)?
+    /// "Restyle in Video" from the Gallery: the clip to use as the video-to-video source (Phase 6).
+    var pendingVideoSource: (url: URL, prompt: String)?
 
     /// Optional Module A. Created at launch (cheap: no engine starts until a run does).
     @ObservationIgnored let training: TrainingService
@@ -97,6 +101,7 @@ final class AppState {
         self.runtime = runtime
         let backend = PyTorchBackend(runtime: runtime)
         self.imageBackend = backend
+        self.loadedModels = LoadedModels(library: library, backend: backend)
         let gallery = GalleryStore(container: container)
         self.gallery = gallery
         self.generationQueue = GenerationQueue(backend: queueBackend ?? backend, gallery: gallery, settings: settings, chipName: hardware.chipName) {
@@ -111,8 +116,10 @@ final class AppState {
         training.cloud = cloud
         crashReporter = CrashReporter(settings: settings)
         let queue = generationQueue
-        training.generationIsBusy = { queue.current != nil }
+        training.generationIsBusy = { queue.current != nil || queue.activeHold != nil }
         training.freeGenerationMemory = { await backend.unload() }
+        // Several models may stay loaded, within the memory budget (Phase 5).
+        backend.budgetBytes = { [weak self] in self?.memoryBudget.usableBytes }
         generationQueue.blockedReason = { [weak training] in
             guard let live = training?.live, !live.inCloud else { return nil }
             return "Training is using the GPU (step \(live.step) of \(live.total)). Pause or stop it in Train, then generate."
@@ -153,6 +160,35 @@ final class AppState {
         return session
     }
 
+    @ObservationIgnored private var linkedFoldersDraft: LinkedFolders?
+    @ObservationIgnored private var modelMoverDraft: ModelMover?
+
+    /// Model folders linked in place (Phase 4).
+    var linkedFolders: LinkedFolders {
+        if let linkedFoldersDraft { return linkedFoldersDraft }
+        let folders = LinkedFolders(settings: settings, library: library, inspector: weightsInspector)
+        linkedFoldersDraft = folders
+        return folders
+    }
+
+    /// Moves downloaded models when the models folder changes (Phase 4).
+    var modelMover: ModelMover {
+        if let modelMoverDraft { return modelMoverDraft }
+        let mover = ModelMover(library: library)
+        modelMoverDraft = mover
+        return mover
+    }
+
+    /// At launch: link new files in linked folders, and profile every model in the background so
+    /// the Library and pickers never wait on file reads.
+    func refreshModelsInBackground() {
+        let models = library.models.compactMap(RunnableModel.init)
+        Task.detached(priority: .utility) { for model in models { _ = model.profile } }
+        if !settings.linkedModelFolders.isEmpty, !usesInMemoryStore {
+            Task { await linkedFolders.rescan() }
+        }
+    }
+
     @ObservationIgnored private var workflowRunsDraft: WorkflowRunController?
     /// The workflow runner if it exists (without creating it).
     var startedWorkflowRuns: WorkflowRunController? { workflowRunsDraft }
@@ -165,6 +201,7 @@ final class AppState {
             resolveModel: { [unowned self] id in self.library.model(id: id).flatMap(RunnableModel.init) },
             budget: { [unowned self] in self.memoryBudget })
         controller.engineReady = { [unowned self] in self.runtime.status(of: .diffusers).isReady }
+        controller.engine.imageEngine = imageBackend
         controller.catalog = { [unowned self] in StaticModelCatalog.library(self.library, backend: self.imageBackend) }
         if usesInMemoryStore {
             controller.runsRoot = FileManager.default.temporaryDirectory.appendingPathComponent("ModelForgeRuns-\(UUID().uuidString)")

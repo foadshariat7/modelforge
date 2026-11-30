@@ -1,9 +1,8 @@
 import Foundation
 
 /// The first built-in node set. Generation nodes are deliberately coarse: each one runs a whole
-/// pipeline through the existing engine, exactly as the Image, Video and Audio workspaces do, so
-/// graphs work end to end early. Finer nodes (separate encode, sample and decode) come once the
-/// engine keeps loaded objects between calls (Phase 5).
+/// pipeline through the existing engine, exactly as the Image, Video and Audio workspaces do.
+/// Fine-grained image nodes (Encode Prompt, Sample, Decode…) are in `ImageNodes` (Phase 5).
 nonisolated enum BuiltInNodes {
     // MARK: Identifiers
 
@@ -27,14 +26,18 @@ nonisolated enum BuiltInNodes {
     static let previewImage: NodeTypeID = "core.previewImage"
     static let joinText: NodeTypeID = "core.joinText"
     static let math: NodeTypeID = "core.math"
+    // Phase 6: video to video and video exports.
+    static let videoToVideo: NodeTypeID = "core.videoToVideo"
+    static let exportGIF: NodeTypeID = "core.exportGIF"
+    static let extractFrames: NodeTypeID = "core.extractFrames"
 
     static var all: [NodeDefinition] {
         [promptNode, numberNode, booleanNode, seedNode, loadMediaNode(loadImage, "Load Image", .image),
          loadMediaNode(loadVideo, "Load Video", .video), loadMediaNode(loadAudio, "Load Audio", .audio),
          loadModelNode, applyLoRANode,
-         textToImageNode, imageToImageNode, textToVideoNode, imageToVideoNode, textToAudioNode,
+         textToImageNode, imageToImageNode, textToVideoNode, imageToVideoNode, videoToVideoNode, textToAudioNode,
          saveNode(saveImage, "Save Image", .image), saveNode(saveVideo, "Save Video", .video), saveNode(saveAudio, "Save Audio", .audio),
-         previewImageNode, joinTextNode, mathNode]
+         exportGIFNode, extractFramesNode, previewImageNode, joinTextNode, mathNode]
     }
 
     // MARK: Inputs
@@ -80,8 +83,10 @@ nonisolated enum BuiltInNodes {
 
     static let loadModelNode = NodeDefinition(
         id: loadModel, displayName: "Load Model", category: .model,
-        summary: "An installed model from your Library. It is loaded into memory when the workflow runs.",
-        outputs: [PortDefinition("model", "Model", .model)],
+        summary: "An installed model from your Library. It is loaded into memory when the workflow runs. Its text encoder and VAE feed the fine-grained image nodes.",
+        outputs: [PortDefinition("model", "Model", .model),
+                  PortDefinition("textEncoder", "Text Encoder", .textEncoder),
+                  PortDefinition("vae", "VAE", .vae)],
         parameters: [ParameterDefinition(id: "model", name: "Model", kind: .model(media: nil, lora: false), defaultValue: nil)],
         execution: ExecutionTraits(lane: .gpu))
 
@@ -150,6 +155,15 @@ nonisolated enum BuiltInNodes {
         parameters: [frames, steps, guidance.with(default: 5)],
         execution: ExecutionTraits(lane: .gpu), requiredMedia: .video, requiredTask: .imageToVideo)
 
+    static let videoToVideoNode = NodeDefinition(
+        id: videoToVideo, displayName: "Video to Video", category: .generation,
+        summary: "Restyles a clip: the description says what it should become (Wan 2.1 and LTX-Video 0.9.5 or later).",
+        inputs: generationInputs([PortDefinition("video", "Source Video", .video)]), outputs: [PortDefinition("video", "Video", .video)],
+        parameters: [frames, steps, guidance.with(default: 5),
+                     ParameterDefinition(id: "strength", name: "Change", kind: .number(min: 0.1, max: 1, step: 0.05, integer: false),
+                                         defaultValue: .number(0.7), help: "How much the result may differ from the source clip.")],
+        execution: ExecutionTraits(lane: .gpu), requiredMedia: .video)
+
     static let textToAudioNode = NodeDefinition(
         id: textToAudio, displayName: "Text to Audio", category: .generation,
         summary: "Makes music or sound from a description with an audio model.",
@@ -169,6 +183,21 @@ nonisolated enum BuiltInNodes {
                                              defaultValue: .string(""), isRequired: false)],
             execution: ExecutionTraits(lane: .io, isOutput: true))
     }
+
+    static let exportGIFNode = NodeDefinition(
+        id: exportGIF, displayName: "Export GIF", category: .output,
+        summary: "Saves a looping GIF of the clip in the Gallery folder\u{2019}s Exports folder. The clip itself is unchanged.",
+        inputs: [PortDefinition("video", "Video", .video)],
+        parameters: [ParameterDefinition(id: "width", name: "Width", kind: .number(min: 64, max: 1280, step: 16, integer: true), defaultValue: .number(480)),
+                     ParameterDefinition(id: "fps", name: "Frames per second", kind: .number(min: 4, max: 30, step: 1, integer: true), defaultValue: .number(12))],
+        execution: ExecutionTraits(lane: .io, isOutput: true))
+
+    static let extractFramesNode = NodeDefinition(
+        id: extractFrames, displayName: "Extract Frames", category: .output,
+        summary: "Saves the clip\u{2019}s frames as PNG files in a folder in the Gallery folder\u{2019}s Exports folder.",
+        inputs: [PortDefinition("video", "Video", .video)],
+        parameters: [ParameterDefinition(id: "every", name: "Every nth frame", kind: .number(min: 1, max: 120, step: 1, integer: true), defaultValue: .number(1))],
+        execution: ExecutionTraits(lane: .io, isOutput: true))
 
     static let previewImageNode = NodeDefinition(
         id: previewImage, displayName: "Preview Image", category: .output,

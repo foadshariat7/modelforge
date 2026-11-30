@@ -8,6 +8,8 @@ import ImageIO
 nonisolated struct ModelSpec: Equatable, Sendable {
     var model: RunnableModel
     var loras: [LoRASelection] = []
+    /// Embeddings added by Load Embedding (fine-grained nodes, Phase 5).
+    var embeddings: [EmbeddingSelection] = []
 }
 
 /// Turns a generation node into the same request the Image, Video or Audio screen would build.
@@ -31,7 +33,8 @@ nonisolated enum WorkflowRequestBuilder {
     }
 
     static let generationTypes: Set<NodeTypeID> = [
-        BuiltInNodes.textToImage, BuiltInNodes.imageToImage, BuiltInNodes.textToVideo, BuiltInNodes.imageToVideo, BuiltInNodes.textToAudio,
+        BuiltInNodes.textToImage, BuiltInNodes.imageToImage, BuiltInNodes.textToVideo, BuiltInNodes.imageToVideo, BuiltInNodes.videoToVideo,
+        BuiltInNodes.textToAudio,
     ]
 
     /// - Parameters:
@@ -86,9 +89,10 @@ nonisolated enum WorkflowRequestBuilder {
             }
             return .image(request)
 
-        case BuiltInNodes.textToVideo, BuiltInNodes.imageToVideo:
+        case BuiltInNodes.textToVideo, BuiltInNodes.imageToVideo, BuiltInNodes.videoToVideo:
             guard model.mediaKind == .video else { throw BuildError.wrongMedia("\(model.name) doesn\u{2019}t make video.") }
             var request = VideoGenerationRequest.defaults(for: model)
+            if !spec.loras.isEmpty { request.loras = spec.loras }
             request.prompt = prompt
             if let negative { request.negativePrompt = negative }
             request.seed = seed
@@ -98,10 +102,16 @@ nonisolated enum WorkflowRequestBuilder {
             if type == BuiltInNodes.textToVideo {
                 if let width = tuned("width") { request.width = Int(width) }
                 if let height = tuned("height") { request.height = Int(height) }
+            } else if type == BuiltInNodes.videoToVideo {
+                guard case .media(let urls, .video)? = inputs["video"], let source = urls.first else {
+                    throw BuildError.missingInput("Connect a clip to Source Video.")
+                }
+                request.sourceVideo = source
+                request.strength = value("strength") ?? 0.7
             } else {
                 request.startImage = try image("image")
             }
-            return .video(request.normalized(for: model.architecture))
+            return .video(request.normalized(for: model))
 
         case BuiltInNodes.textToAudio:
             guard model.mediaKind == .audio else { throw BuildError.wrongMedia("\(model.name) doesn\u{2019}t make audio.") }
@@ -128,6 +138,11 @@ nonisolated enum WorkflowRequestBuilder {
     /// settings the user hasn't changed.
     static func recommended(type: NodeTypeID, model: RunnableModel) -> [String: Double] {
         switch type {
+        case ImageNodes.sample:
+            let request = ImageGenerationRequest.defaults(for: model)
+            var values: [String: Double] = ["steps": Double(request.steps)]
+            if let guidance = request.guidance { values["guidance"] = guidance }
+            return values
         case BuiltInNodes.textToImage, BuiltInNodes.imageToImage:
             let request = ImageGenerationRequest.defaults(for: model)
             var values: [String: Double] = ["steps": Double(request.steps)]
@@ -137,8 +152,8 @@ nonisolated enum WorkflowRequestBuilder {
                 values["height"] = Double(request.height)
             }
             return values
-        case BuiltInNodes.textToVideo, BuiltInNodes.imageToVideo:
-            let request = VideoGenerationRequest.defaults(for: model).normalized(for: model.architecture)
+        case BuiltInNodes.textToVideo, BuiltInNodes.imageToVideo, BuiltInNodes.videoToVideo:
+            let request = VideoGenerationRequest.defaults(for: model).normalized(for: model)
             var values: [String: Double] = ["steps": Double(request.steps), "guidance": request.guidance, "frames": Double(request.frames)]
             if type == BuiltInNodes.textToVideo {
                 values["width"] = Double(request.width)

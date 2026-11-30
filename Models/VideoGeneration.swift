@@ -15,6 +15,7 @@ nonisolated enum VideoCodec: String, Codable, CaseIterable, Identifiable, Sendab
 /// What each video family accepts: frame counts are `multiple × k + 1`, sizes
 /// are multiples of `sizeMultiple`, and each was trained at a frame rate.
 nonisolated struct VideoRules: Equatable, Sendable {
+    var variant: VideoVariant = .ltxVideo
     var frameMultiple: Int
     var sizeMultiple: Int
     var minFrames: Int
@@ -26,36 +27,54 @@ nonisolated struct VideoRules: Equatable, Sendable {
     var steps: Int
     var guidance: Double
     var negativePrompt: String
-    /// The family can animate a still image with its text-to-video weights.
+    /// The family can animate a still image.
     var canStartFromImage: Bool
+    /// Image-to-video only: a start image is required.
+    var requiresStartImage = false
+    /// Video LoRAs can be applied (Phase 6).
+    var supportsLoRA = false
+    /// Can restyle an existing clip (Phase 6).
+    var supportsVideoToVideo = false
+    var preview: VideoPreview = .none
+    /// Wan 2.2 A14B: guidance for the low-noise expert (nil: one expert).
+    var secondGuidance: Double?
+    /// Decode in tiles to lower the peak. True for every family before Phase 6; false for Wan 2.2
+    /// TI2V-5B, whose tiled decode needed far more memory on Apple GPUs (measured: 37 → 95 GB at 640×352).
+    var vaeTiling = true
 
+    init(variant: VideoVariant = .ltxVideo, frameMultiple: Int, sizeMultiple: Int, minFrames: Int, maxFrames: Int, fps: Double,
+         width: Int, height: Int, frames: Int, steps: Int, guidance: Double, negativePrompt: String, canStartFromImage: Bool,
+         requiresStartImage: Bool = false, supportsLoRA: Bool = false, supportsVideoToVideo: Bool = false,
+         preview: VideoPreview = .none, secondGuidance: Double? = nil, vaeTiling: Bool = true) {
+        self.variant = variant
+        self.frameMultiple = frameMultiple
+        self.sizeMultiple = sizeMultiple
+        self.minFrames = minFrames
+        self.maxFrames = maxFrames
+        self.fps = fps
+        self.width = width
+        self.height = height
+        self.frames = frames
+        self.steps = steps
+        self.guidance = guidance
+        self.negativePrompt = negativePrompt
+        self.canStartFromImage = canStartFromImage
+        self.requiresStartImage = requiresStartImage
+        self.supportsLoRA = supportsLoRA
+        self.supportsVideoToVideo = supportsVideoToVideo
+        self.preview = preview
+        self.secondGuidance = secondGuidance
+        self.vaeTiling = vaeTiling
+    }
+
+    /// The family's rules when only the architecture is known (from `VideoFamilies`).
     static func forArchitecture(_ architecture: ModelArchitecture) -> VideoRules {
-        switch architecture {
-        case .wan:
-            return VideoRules(frameMultiple: 4, sizeMultiple: 16, minFrames: 5, maxFrames: 81, fps: 16,
-                              width: 832, height: 480, frames: 81, steps: 40, guidance: 5,
-                              negativePrompt: "bright tones, overexposed, static, blurred details, subtitles, worst quality, low quality, JPEG artifacts, ugly, deformed, disfigured, still picture, messy background",
-                              canStartFromImage: false)
-        case .cogVideoX:
-            return VideoRules(frameMultiple: 8, sizeMultiple: 16, minFrames: 9, maxFrames: 49, fps: 8,
-                              width: 720, height: 480, frames: 49, steps: 50, guidance: 6,
-                              negativePrompt: "", canStartFromImage: false)
-        case .hunyuanVideo:
-            return VideoRules(frameMultiple: 4, sizeMultiple: 16, minFrames: 5, maxFrames: 129, fps: 24,
-                              width: 848, height: 480, frames: 61, steps: 30, guidance: 6,
-                              negativePrompt: "", canStartFromImage: false)
-        case .ltx2:
-            // LTX-2 (2.0–2.5): video with a synchronized soundtrack; 32× spatial, 8× temporal compression.
-            return VideoRules(frameMultiple: 8, sizeMultiple: 32, minFrames: 9, maxFrames: 241, fps: 24,
-                              width: 768, height: 512, frames: 121, steps: 30, guidance: 3,
-                              negativePrompt: "worst quality, inconsistent motion, blurry, jittery, distorted",
-                              canStartFromImage: true)
-        default: // LTX-Video
-            return VideoRules(frameMultiple: 8, sizeMultiple: 32, minFrames: 9, maxFrames: 257, fps: 24,
-                              width: 768, height: 512, frames: 97, steps: 40, guidance: 3,
-                              negativePrompt: "worst quality, inconsistent motion, blurry, jittery, distorted",
-                              canStartFromImage: true)
-        }
+        VideoFamilies.rules(VideoFamilies.variant(for: architecture))
+    }
+
+    /// The rules for this model's variant (Wan 2.2 TI2V-5B and A14B differ).
+    static func forModel(_ model: RunnableModel) -> VideoRules {
+        VideoFamilies.rules(VideoFamilies.variant(for: model))
     }
 
     /// Nearest valid frame count (`multiple × k + 1`) within the family's range.
@@ -96,13 +115,23 @@ nonisolated struct VideoGenerationRequest: Codable, Equatable, Sendable {
     var codec: VideoCodec = .h264
     /// Animate this picture (image-to-video).
     var startImage: URL?
+    // Added in Phase 6. Optional, so requests saved earlier still decode.
+    /// Wan 2.2 A14B: guidance for the low-noise expert.
+    var guidance2: Double?
+    /// Video LoRAs.
+    var loras: [LoRASelection]?
+    /// Video to video: restyle this clip.
+    var sourceVideo: URL?
+    /// Video to video: how much to change the clip (0 keeps it, 1 ignores it).
+    var strength: Double?
 
     var durationSeconds: Double { Double(frames) / max(fps, 1) }
 
     static func defaults(for model: RunnableModel) -> VideoGenerationRequest {
-        let rules = VideoRules.forArchitecture(model.architecture)
+        let rules = VideoRules.forModel(model)
         var request = VideoGenerationRequest(prompt: "", negativePrompt: rules.negativePrompt, width: rules.width, height: rules.height,
                                              frames: rules.frames, fps: rules.fps, steps: rules.steps, guidance: rules.guidance)
+        request.guidance2 = rules.secondGuidance
         if model.isDistilled {
             request.steps = 8
             request.guidance = 1
@@ -110,9 +139,17 @@ nonisolated struct VideoGenerationRequest: Codable, Equatable, Sendable {
         return request
     }
 
+    /// Snaps sizes and frame count to what the model's variant accepts.
+    func normalized(for model: RunnableModel) -> VideoGenerationRequest {
+        normalized(rules: VideoRules.forModel(model))
+    }
+
     /// Snaps sizes and frame count to what the family accepts.
     func normalized(for architecture: ModelArchitecture) -> VideoGenerationRequest {
-        let rules = VideoRules.forArchitecture(architecture)
+        normalized(rules: VideoRules.forArchitecture(architecture))
+    }
+
+    func normalized(rules: VideoRules) -> VideoGenerationRequest {
         var copy = self
         copy.width = rules.validSize(width)
         copy.height = rules.validSize(height)

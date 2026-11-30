@@ -11,6 +11,11 @@ struct WorkflowModelOption: Identifiable {
     var isLoRA: Bool
     var support: BackendSupport
     var estimate: MemoryEstimate?
+    var category: ModelCategory = .checkpoint
+    /// LoRAs: the family they fit.
+    var baseArchitecture: ModelArchitecture?
+    /// "Wan 2.2 · Text to Video · A14B".
+    var summary: String = ""
 }
 
 /// The right-hand inspector: the workflow when nothing is selected, one node's settings, or
@@ -335,6 +340,14 @@ private struct ParameterEditor: View {
     /// For settings the model tunes: its recommended value, used while the setting is unchanged.
     var recommended: Double?
     @State private var showingImporter = false
+    @State private var showAllLoRAs = false
+
+    /// For Apply LoRA: the family of the model it's applied to.
+    private var upstreamFamily: ModelArchitecture? {
+        guard let source = WorkflowValidator.modelSource(for: node.id, in: model.document, registry: model.registry),
+              let id = source.loader.parameters["model"]?.stringValue else { return nil }
+        return options.first { $0.id == id }?.architecture
+    }
 
     private var isUnchanged: Bool { node.parameters[parameter.id] == nil }
     private var value: ParameterValue? {
@@ -358,7 +371,7 @@ private struct ParameterEditor: View {
                 Toggle(parameter.name, isOn: Binding(get: { value?.boolValue ?? false }, set: { set(.bool($0)) }))
             case .choice(let choices):
                 Picker(parameter.name, selection: Binding(get: { value?.stringValue ?? choices.first ?? "" }, set: { set(.string($0)) })) {
-                    ForEach(choices, id: \.self) { Text($0.capitalized).tag($0) }
+                    ForEach(choices, id: \.self) { Text($0.first?.isUppercase == true ? $0 : $0.capitalized).tag($0) }
                 }
             case .seed:
                 SeedEditor(value: value?.numberValue) { set($0.map { .number(Double($0)) }) }
@@ -366,6 +379,8 @@ private struct ParameterEditor: View {
                 assetEditor(kind)
             case .model(let media, let lora):
                 modelEditor(media: media, lora: lora)
+            case .component(let category):
+                componentEditor(category)
             }
         }
         if let help = parameter.help { Text(help).font(.caption).foregroundStyle(.secondary) }
@@ -408,7 +423,14 @@ private struct ParameterEditor: View {
 
     @ViewBuilder
     private func modelEditor(media: MediaKind?, lora: Bool) -> some View {
-        let candidates = options.filter { $0.isLoRA == lora && (media == nil || $0.mediaKind == media) }
+        // LoRAs: only those that fit the model they're applied to, unless "Show All LoRAs" is on.
+        let family = lora ? upstreamFamily : nil
+        let all = options.filter { $0.isLoRA == lora && (lora || $0.category.isBaseModel) && (media == nil || $0.mediaKind == media || lora) }
+        let candidates = all.filter { option in
+            guard lora, !showAllLoRAs, let family, family != .unknown else { return true }
+            let base = option.baseArchitecture ?? option.architecture
+            return base == .unknown || base == family || option.id == value?.stringValue
+        }
         let selected = value?.stringValue
         Picker(parameter.name, selection: Binding(get: { selected ?? "" }, set: { set($0.isEmpty ? nil : .string($0)) })) {
             Text(lora ? "Choose a LoRA" : "Choose a model").tag("")
@@ -425,12 +447,55 @@ private struct ParameterEditor: View {
             }
         }
         if candidates.isEmpty {
-            Text(lora ? "No LoRAs are installed. Find them in Discover." : "No models are installed. Find them in Discover.")
+            Text(lora ? (all.isEmpty ? "No LoRAs are installed. Find them in Discover." : "None of your LoRAs is made for \(family?.title ?? "this model").")
+                 : "No models are installed. Find them in Discover.")
                 .font(.caption).foregroundStyle(.secondary)
+        }
+        if lora, let family, family != .unknown, all.count != candidates.count || showAllLoRAs {
+            Toggle("Show LoRAs for other families", isOn: $showAllLoRAs).font(.caption)
+            if !showAllLoRAs {
+                Text("Showing LoRAs made for \(family.title).").font(.caption).foregroundStyle(.secondary)
+            }
+        }
+        if let option = candidates.first(where: { $0.id == selected }), !option.summary.isEmpty {
+            Text(option.summary).font(.caption).foregroundStyle(.secondary)
         }
         if let option = candidates.first(where: { $0.id == selected }), !option.isLoRA {
             ModelFacts(support: option.support, estimate: option.estimate, budget: budget, suggestion: nil,
                        tier: option.estimate.map(budget.tier(for:)))
+        }
+    }
+}
+
+extension ParameterEditor {
+    /// Load VAE and Load Embedding: installed add-ons of one category. Embeddings are filtered to
+    /// the family of the model whose text encoder they extend.
+    @ViewBuilder
+    func componentEditor(_ category: ModelCategory) -> some View {
+        let family: ModelArchitecture? = category == .embedding
+            ? WorkflowValidator.loader(feeding: node.id, port: "textEncoder", in: model.document)
+                .flatMap { loader in options.first { $0.id == loader.parameters["model"]?.stringValue }?.architecture }
+            : nil
+        let all = options.filter { $0.category == category }
+        let candidates = all.filter { option in
+            guard let family, family != .unknown, let base = option.baseArchitecture, base != .unknown else { return true }
+            return base == family || option.id == value?.stringValue
+        }
+        let selected = value?.stringValue
+        Picker(parameter.name, selection: Binding(get: { selected ?? "" }, set: { set($0.isEmpty ? nil : .string($0)) })) {
+            Text("Choose \(category.phrase)").tag("")
+            ForEach(candidates) { option in Text(option.name).tag(option.id) }
+            if let selected, !selected.isEmpty, !all.contains(where: { $0.id == selected }) {
+                Text("\(selected) (not installed)").tag(selected)
+            }
+        }
+        if candidates.isEmpty {
+            Text(all.isEmpty ? "No \(category.pluralPhrase) are installed. Find them in Discover, or link a folder that has them."
+                 : "None of your \(category.pluralPhrase) is made for \(family?.title ?? "this model").")
+                .font(.caption).foregroundStyle(.secondary)
+        }
+        if let option = all.first(where: { $0.id == selected }), !option.summary.isEmpty {
+            Text(option.summary).font(.caption).foregroundStyle(.secondary)
         }
     }
 }

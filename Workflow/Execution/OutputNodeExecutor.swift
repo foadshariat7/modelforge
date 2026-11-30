@@ -6,7 +6,8 @@ import Foundation
 @MainActor
 final class OutputNodeExecutor: NodeExecutionBackend {
     let id = "gallery"
-    static let handled: Set<NodeTypeID> = [BuiltInNodes.saveImage, BuiltInNodes.saveVideo, BuiltInNodes.saveAudio]
+    static let handled: Set<NodeTypeID> = [BuiltInNodes.saveImage, BuiltInNodes.saveVideo, BuiltInNodes.saveAudio,
+                                           BuiltInNodes.exportGIF, BuiltInNodes.extractFrames]
 
     private let gallery: GalleryStore
     private let destination: () -> URL
@@ -20,6 +21,9 @@ final class OutputNodeExecutor: NodeExecutionBackend {
     func canExecute(_ definition: NodeDefinition) -> Bool { Self.handled.contains(definition.id) }
 
     func execute(_ invocation: NodeInvocation, progress: @escaping @MainActor (NodeProgress) -> Void) async throws -> [String: WorkflowValue] {
+        if invocation.node.type == BuiltInNodes.exportGIF || invocation.node.type == BuiltInNodes.extractFrames {
+            return try await export(invocation, progress: progress)
+        }
         guard let port = invocation.definition.inputs.first, case .media(let files, _)? = invocation.inputs[port.id], !files.isEmpty else {
             throw NodeExecutionError.message("Connect a result to save.")
         }
@@ -63,6 +67,30 @@ final class OutputNodeExecutor: NodeExecutionBackend {
             saved.append(record.id)
         }
         context.saved[invocation.node.id, default: []].append(contentsOf: saved)
+        return [:]
+    }
+
+    /// Export GIF and Extract Frames (Phase 6): new files in the Gallery folder's Exports folder;
+    /// the clip itself is never changed.
+    private func export(_ invocation: NodeInvocation, progress: @escaping @MainActor (NodeProgress) -> Void) async throws -> [String: WorkflowValue] {
+        guard case .media(let clips, .video)? = invocation.inputs["video"], !clips.isEmpty else { throw NodeExecutionError.message("Connect a clip.") }
+        let folder = destination().appendingPathComponent("Exports", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        var written: [URL] = []
+        for clip in clips {
+            let stem = clip.deletingPathExtension().lastPathComponent
+            if invocation.node.type == BuiltInNodes.exportGIF {
+                progress(.status("Making the GIF"))
+                let target = unique(folder.appendingPathComponent(stem).appendingPathExtension("gif"))
+                let options = VideoFrames.GIFOptions(width: Int(invocation.number("width") ?? 480), fps: invocation.number("fps") ?? 12)
+                written.append(try await VideoFrames.exportGIF(clip, to: target, options: options))
+            } else {
+                progress(.status("Extracting frames"))
+                let target = unique(folder.appendingPathComponent("\(stem) frames"))
+                written += try await VideoFrames.extractFrames(clip, to: target, every: Int(invocation.number("every") ?? 1))
+            }
+        }
+        context?.producedFiles[invocation.node.id] = written
         return [:]
     }
 

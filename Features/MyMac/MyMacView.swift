@@ -43,17 +43,8 @@ struct MyMacView: View {
                     .foregroundStyle(.secondary)
             }
 
-            Section {
-                LabeledContent {
-                    Button("Release Loaded Model") { Task { await appState.imageBackend.unload() } }
-                        .disabled(appState.generationQueue.current != nil)
-                } label: {
-                    Text("Loaded model")
-                    Text("After a generation the engine keeps the model in memory so the next run starts quickly. Releasing it frees that memory; the next run loads it again. It\u{2019}s released automatically after the idle time set in Settings.")
-                }
-            } header: {
-                Text("ModelForge")
-            }
+            LoadedModelsSection(loaded: appState.loadedModels, busy: appState.generationQueue.current != nil,
+                                budget: budget.usableBytes)
 
             Section("Model storage") {
                 storageRows

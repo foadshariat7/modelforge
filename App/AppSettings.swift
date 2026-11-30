@@ -14,6 +14,7 @@ final class AppSettings {
         static let workflowsPath = "workflows.directory"
         static let trainingEnabled = "modules.training.enabled"
         static let cloudEnabled = "modules.cloud.enabled"
+        static let linkedModelFolders = "storage.linkedModelFolders"
         static let memorySafetyMarginPercent = "memory.safetyMarginPercent"
         static let storagePath = "storage.modelsPath"
         static let reuseHuggingFaceCache = "storage.reuseHuggingFaceCache"
@@ -54,6 +55,11 @@ final class AppSettings {
             if clamped != memorySafetyMarginPercent { memorySafetyMarginPercent = clamped }
             defaults.set(clamped, forKey: Key.memorySafetyMarginPercent)
         }
+    }
+
+    /// Model folders linked in place (Settings → Models & Storage), e.g. a ComfyUI `models` folder.
+    var linkedModelFolders: [URL] {
+        didSet { defaults.set(linkedModelFolders.map(\.path), forKey: Key.linkedModelFolders) }
     }
 
     /// Where downloaded models live. Can be an external drive.
@@ -157,6 +163,7 @@ final class AppSettings {
         } else {
             workflowsDirectory = Self.defaultWorkflowsDirectory
         }
+        linkedModelFolders = (defaults.stringArray(forKey: Key.linkedModelFolders) ?? []).map { URL(fileURLWithPath: $0, isDirectory: true) }
         if let path = defaults.string(forKey: Key.storagePath), !path.isEmpty {
             storageDirectory = URL(fileURLWithPath: path, isDirectory: true)
         } else {

@@ -47,15 +47,62 @@ final class VideoGenerationViewModel {
     // MARK: Models
 
     var availableModels: [RunnableModel] {
-        appState.library.models.compactMap(RunnableModel.init).filter { $0.mediaKind == .video && !$0.isLoRA }
+        appState.library.models.compactMap(RunnableModel.init).filter { $0.mediaKind == .video && $0.isSelectableBaseModel }
     }
 
     var selectedModel: RunnableModel? { availableModels.first { $0.id == selectedModelID } }
     var support: BackendSupport? { selectedModel.map(appState.imageBackend.support(for:)) }
-    var rules: VideoRules { VideoRules.forArchitecture(selectedModel?.architecture ?? .ltxVideo) }
+    var rules: VideoRules { selectedModel.map(VideoRules.forModel) ?? VideoRules.forArchitecture(.ltxVideo) }
 
     var startImageSupport: (supported: Bool, required: Bool) {
         selectedModel.map(PyTorchBackend.startImageSupport(for:)) ?? (false, false)
+    }
+
+    // MARK: LoRAs and source video (Phase 6)
+
+    /// Installed LoRAs made for the selected video model's family.
+    var compatibleLoRAs: [RunnableModel] {
+        guard let model = selectedModel, rules.supportsLoRA else { return [] }
+        let chosen = Set((request.loras ?? []).map(\.id))
+        return appState.library.loras.compactMap(RunnableModel.init).filter {
+            $0.loraBase == model.architecture && !chosen.contains($0.id)
+        }
+    }
+
+    func addLoRA(_ lora: RunnableModel) {
+        guard let file = lora.loraFile else { return }
+        var list = request.loras ?? []
+        list.append(LoRASelection(id: lora.id, name: lora.name, path: file, weight: 1, sizeBytes: lora.variant.diskBytes))
+        request.loras = list
+    }
+
+    func removeLoRA(_ id: String) {
+        request.loras?.removeAll { $0.id == id }
+        if request.loras?.isEmpty == true { request.loras = nil }
+    }
+
+    /// Length of the chosen source clip, for the length slider's note.
+    var sourceInfo: VideoFrames.Info?
+
+    /// Video to video: keeps a copy of the clip, matches the shape and sets the length to the
+    /// clip's (snapped to the model's rules).
+    func setSourceVideo(_ url: URL) {
+        let copy = ImageGenerationViewModel.keepCopy(of: url)
+        request.sourceVideo = copy
+        request.strength = request.strength ?? 0.7
+        request.startImage = nil
+        Task { @MainActor in
+            guard let info = try? await VideoFrames.info(copy), request.sourceVideo == copy else { return }
+            sourceInfo = info
+            request.frames = rules.validFrames(Int((info.seconds * request.fps).rounded()) + 1)
+            matchAspect(width: Double(info.width), height: Double(info.height))
+        }
+    }
+
+    func clearSourceVideo() {
+        request.sourceVideo = nil
+        request.strength = nil
+        sourceInfo = nil
     }
 
     var lengthDescription: String {
@@ -85,6 +132,12 @@ final class VideoGenerationViewModel {
 
     /// Why Generate is disabled, when it isn't obvious from the form.
     var blockedReason: String? {
+        if request.sourceVideo != nil {
+            if !rules.supportsVideoToVideo { return "This model can\u{2019}t restyle a video. Remove the source video or choose another model." }
+            if request.startImage != nil { return "Use either a start image or a source video, not both." }
+            return nil
+        }
+        if !(request.loras ?? []).isEmpty && !rules.supportsLoRA { return "This model can\u{2019}t use LoRAs. Remove them to generate." }
         if startImageSupport.required && request.startImage == nil { return "This model animates a picture: choose a start image." }
         if request.startImage != nil && !startImageSupport.supported { return "This model can\u{2019}t start from an image." }
         return nil
@@ -96,6 +149,7 @@ final class VideoGenerationViewModel {
     var canGenerate: Bool {
         selectedModel != nil && seedError == nil && (engineReady || cloudRun.target == .cloud)
             && (support == .supported || cloudRun.target == .cloud) && blockedReason == nil
+            && !(cloudRun.target == .cloud && (request.sourceVideo != nil || !(request.loras ?? []).isEmpty))
             && !request.prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
@@ -107,6 +161,9 @@ final class VideoGenerationViewModel {
         if local && !engineReady { return "Finish setting up the engine to generate on this Mac." }
         if local, case .unsupported? = support { return "This model can\u{2019}t run on this Mac. Choose another model." }
         if let blockedReason { return blockedReason }
+        if !local && (request.sourceVideo != nil || !(request.loras ?? []).isEmpty) {
+            return "Video to video and LoRAs run on this Mac only. Remove them or run on This Mac."
+        }
         if request.prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return "Describe the video to generate." }
         if let seedError { return seedError }
         if estimate == nil { return "Checking how much memory this needs\u{2026}" }
@@ -132,7 +189,7 @@ final class VideoGenerationViewModel {
                                                                 suggestion: memorySuggestion ?? "Try fewer frames or a smaller size.")
             return
         }
-        var job = request.normalized(for: model.architecture)
+        var job = request.normalized(for: model)
         job.seed = SeedInput.value(seedText, random: randomSeed)
         appState.generationQueue.enqueue(.video(job), model: model, estimatedBytes: estimate.recommendedBytes)
         selectedRecordID = nil
@@ -150,7 +207,7 @@ final class VideoGenerationViewModel {
     var hostedRequest: HostedRequest? {
         guard let model = selectedModel else { return nil }
         _ = model
-        return HostedRequest(video: request.normalized(for: model.architecture))
+        return HostedRequest(video: request.normalized(for: model))
     }
 
     private var cloudUploads: [String] {
@@ -162,7 +219,7 @@ final class VideoGenerationViewModel {
     /// After the user confirmed the cloud cost.
     func enqueueCloud(_ options: CloudRunOptions) {
         guard let model = selectedModel, let estimate else { return }
-        var job = request.normalized(for: model.architecture)
+        var job = request.normalized(for: model)
         job.seed = SeedInput.value(seedText, random: randomSeed)
         appState.generationQueue.enqueue(.video(job), model: model, estimatedBytes: estimate.recommendedBytes, cloud: options)
         selectedRecordID = nil
@@ -217,6 +274,16 @@ final class VideoGenerationViewModel {
 
     /// Applies settings from the Gallery ("Reuse Settings" or "Animate in Video").
     func consumePendingReuse() {
+        if let source = appState.pendingVideoSource {
+            appState.pendingVideoSource = nil
+            if !rules.supportsVideoToVideo,
+               let capable = availableModels.first(where: { VideoRules.forModel($0).supportsVideoToVideo }) {
+                selectedModelID = capable.id
+            }
+            setSourceVideo(source.url)
+            if request.prompt.isEmpty { request.prompt = source.prompt }
+            selectedRecordID = nil
+        }
         if let image = appState.pendingVideoStartImage {
             appState.pendingVideoStartImage = nil
             if startImageSupport.supported == false,
@@ -234,6 +301,9 @@ final class VideoGenerationViewModel {
         if let image = request.startImage, !FileManager.default.fileExists(atPath: image.path) {
             request.startImage = nil
         }
+        if let source = request.sourceVideo, !FileManager.default.fileExists(atPath: source.path) { clearSourceVideo() }
+        request.loras = request.loras?.filter { FileManager.default.fileExists(atPath: $0.path.path) }
+        if request.loras?.isEmpty == true { request.loras = nil }
         if let seed = pending.request.seed {
             seedText = String(seed)
             randomSeed = false
@@ -254,9 +324,10 @@ final class VideoGenerationViewModel {
 
     private func modelChanged() {
         guard let model = selectedModel else { return }
-        let keep = (request.prompt, request.startImage, request.codec, request.count)
+        let keep = (request.prompt, request.startImage, request.codec, request.count, request.sourceVideo, request.strength)
         request = .defaults(for: model)
-        (request.prompt, request.startImage, request.codec, request.count) = keep
+        (request.prompt, request.startImage, request.codec, request.count, request.sourceVideo, request.strength) = keep
+        // LoRAs are family-specific, so they reset with the model.
         if let image = request.startImage, let size = Self.pixelSize(of: image) { matchAspect(width: size.width, height: size.height) }
     }
 }

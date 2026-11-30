@@ -20,6 +20,7 @@ private struct VideoWorkspace: View {
     @Environment(\.navigate) private var navigate
     @Bindable var viewModel: VideoGenerationViewModel
     @State private var showingImporter = false
+    @State private var showingVideoImporter = false
     @FocusState private var promptFocused: Bool
     @AppStorage("video.advancedExpanded") private var advancedExpanded = false
 
@@ -199,8 +200,27 @@ private struct VideoWorkspace: View {
                         Text(String(format: "%.1f", viewModel.request.guidance)).monospacedDigit().frame(width: 32, alignment: .trailing)
                     }
                 }
+                if viewModel.request.guidance2 != nil {
+                    LabeledContent("Low-noise guidance") {
+                        HStack {
+                            Slider(value: Binding(get: { viewModel.request.guidance2 ?? 3 }, set: { viewModel.request.guidance2 = $0 }),
+                                   in: 1...12, step: 0.5).labelsHidden()
+                                .accessibilityLabel("Low-noise guidance")
+                            Text(String(format: "%.1f", viewModel.request.guidance2 ?? 3)).monospacedDigit().frame(width: 32, alignment: .trailing)
+                        }
+                    }
+                    Text("Wan 2.2 A14B works in two stages: the first expert sets the layout and motion, the second adds detail. This is the second one\u{2019}s guidance.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
                 SeedRow(randomSeed: $viewModel.randomSeed, seedText: $viewModel.seedText, error: viewModel.seedError,
                         randomize: viewModel.randomizeSeed)
+            }
+
+            if viewModel.rules.supportsVideoToVideo || viewModel.request.sourceVideo != nil {
+                sourceVideoSection
+            }
+            if viewModel.rules.supportsLoRA || !(viewModel.request.loras ?? []).isEmpty {
+                loraSection
             }
 
             if appState.settings.cloudEnabled {
@@ -210,6 +230,90 @@ private struct VideoWorkspace: View {
         .formStyle(.grouped)
         .scrollContentBackground(.hidden)
         .onChange(of: viewModel.promptFocusRequest) { _, _ in promptFocused = true }
+    }
+
+    // MARK: Video to video and LoRAs (Phase 6)
+
+    private var sourceVideoSection: some View {
+        Section {
+            if let url = viewModel.request.sourceVideo {
+                HStack(alignment: .top) {
+                    ThumbnailView(url: url, maxPixels: 160)
+                        .frame(width: 96, height: 64)
+                        .clipShape(RoundedRectangle(cornerRadius: StudioTokens.controlRadius))
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(url.lastPathComponent).lineLimit(1).truncationMode(.middle)
+                        if let info = viewModel.sourceInfo {
+                            Text("\(info.width) \u{00D7} \(info.height) \u{00B7} \(String(format: "%.1f", info.seconds)) s")
+                                .font(.caption).foregroundStyle(.secondary).monospacedDigit()
+                        }
+                        HStack {
+                            Button("Replace\u{2026}") { showingVideoImporter = true }
+                            Button("Remove") { viewModel.clearSourceVideo() }
+                        }
+                        .buttonStyle(.borderless)
+                    }
+                }
+                LabeledContent("Change") {
+                    HStack {
+                        Slider(value: Binding(get: { viewModel.request.strength ?? 0.7 }, set: { viewModel.request.strength = $0 }),
+                               in: 0.1...1, step: 0.05).labelsHidden().accessibilityLabel("How much to change the video")
+                        Text("\(Int((viewModel.request.strength ?? 0.7) * 100))%").monospacedDigit().frame(width: 40, alignment: .trailing)
+                    }
+                }
+                if !viewModel.rules.supportsVideoToVideo {
+                    StatusNotice(text: "This model can\u{2019}t restyle a video. Remove it, or choose a model that can.", tone: .caution).font(.caption)
+                }
+            } else {
+                Button("Choose Source Video\u{2026}") { showingVideoImporter = true }
+            }
+        } header: {
+            Text(viewModel.request.sourceVideo == nil ? "Source video" : "Source video (1)")
+        } footer: {
+            Text("Optional. Restyle a clip: the description says what it should become. Lower values keep more of the original.")
+                .foregroundStyle(.secondary)
+        }
+        .dropDestination(for: URL.self) { urls, _ in
+            guard let url = urls.first, ThumbnailCache.isVideo(url) else { return false }
+            viewModel.setSourceVideo(url)
+            return true
+        }
+        .fileImporter(isPresented: $showingVideoImporter, allowedContentTypes: [.movie]) { result in
+            if case .success(let url) = result {
+                let access = url.startAccessingSecurityScopedResource()
+                viewModel.setSourceVideo(url)
+                if access { url.stopAccessingSecurityScopedResource() }
+            }
+        }
+    }
+
+    private var loraSection: some View {
+        Section {
+            ForEach(Binding(get: { viewModel.request.loras ?? [] }, set: { viewModel.request.loras = $0.isEmpty ? nil : $0 })) { $lora in
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack {
+                        Text(lora.name).lineLimit(1).truncationMode(.middle)
+                        Spacer()
+                        Button { viewModel.removeLoRA(lora.id) } label: { Image(systemName: "minus.circle") }
+                            .buttonStyle(.borderless).accessibilityLabel("Remove \(lora.name)").help("Remove")
+                    }
+                    HStack {
+                        Slider(value: $lora.weight, in: -1...2, step: 0.05).labelsHidden().accessibilityLabel("\(lora.name) weight")
+                        Text(String(format: "%.2f", lora.weight)).monospacedDigit().frame(width: 40, alignment: .trailing)
+                    }
+                }
+            }
+            Menu("Add LoRA") {
+                if viewModel.compatibleLoRAs.isEmpty { Text("No LoRAs for this model family are installed") }
+                ForEach(viewModel.compatibleLoRAs) { lora in Button(lora.name) { viewModel.addLoRA(lora) } }
+                Divider()
+                Button("Find LoRAs in Discover\u{2026}") { navigate(.discover) }
+            }
+        } header: {
+            Text((viewModel.request.loras ?? []).isEmpty ? "LoRAs" : "LoRAs (\(viewModel.request.loras!.count))")
+        } footer: {
+            Text("Style or motion add-ons made for this model family.").foregroundStyle(.secondary)
+        }
     }
 
     // MARK: Canvas
@@ -244,7 +348,16 @@ private struct VideoWorkspace: View {
         if let job = queue.current(.video) {
             ZStack(alignment: .bottom) {
                 RoundedRectangle(cornerRadius: StudioTokens.tileRadius).fill(.quaternary)
+                    .overlay {
+                        // The first frame so far, decoded every few steps (Phase 6), in the clip's shape.
+                        if let preview = job.preview {
+                            Image(nsImage: preview).resizable().interpolation(.medium).scaledToFill()
+                                .clipShape(RoundedRectangle(cornerRadius: StudioTokens.tileRadius))
+                                .accessibilityLabel("Preview of the first frame so far")
+                        }
+                    }
                     .aspectRatio(CGFloat(job.videoRequest?.width ?? 16) / CGFloat(max(job.videoRequest?.height ?? 9, 1)), contentMode: .fit)
+                    .clipped()
                     .frame(maxWidth: 900, maxHeight: .infinity)
                 JobProgressBar(job: job) { viewModel.cancelCurrent() }
                     .frame(maxWidth: 520)

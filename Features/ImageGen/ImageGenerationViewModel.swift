@@ -32,6 +32,8 @@ final class ImageGenerationViewModel {
     }
     /// Set when the estimate says the job won't fit; the view asks for confirmation.
     var memoryWarning: String?
+    /// After Reuse Settings: add-ons that aren't installed any more.
+    var reuseNotice: String?
 
     @ObservationIgnored private let appState: AppState
 
@@ -51,7 +53,7 @@ final class ImageGenerationViewModel {
 
     /// Installed image models (LoRAs are listed separately).
     var availableModels: [RunnableModel] {
-        appState.library.models.compactMap(RunnableModel.init).filter { $0.mediaKind == .image && !$0.isLoRA }
+        appState.library.models.compactMap(RunnableModel.init).filter { $0.mediaKind == .image && $0.isSelectableBaseModel }
     }
 
     var selectedModel: RunnableModel? { availableModels.first { $0.id == selectedModelID } }
@@ -62,10 +64,84 @@ final class ImageGenerationViewModel {
 
     /// Installed LoRAs made for the selected model's family (or of unknown family).
     var compatibleLoRAs: [RunnableModel] {
-        let architecture = selectedModel?.architecture ?? .unknown
-        return appState.library.loras.compactMap(RunnableModel.init).filter {
-            ($0.architecture == architecture || $0.architecture == .unknown) && !request.loras.map(\.id).contains($0.id)
+        let model = selectedModel
+        return appState.library.loras.compactMap(RunnableModel.init).filter { lora in
+            (model?.fits(lora: lora) ?? true) && !request.loras.map(\.id).contains(lora.id)
         }
+    }
+
+    /// Installed standalone VAEs that can decode for the selected model (Phase 5).
+    var compatibleVAEs: [RunnableModel] {
+        guard let model = selectedModel else { return [] }
+        return appState.library.models.compactMap(RunnableModel.init).filter {
+            $0.profile.category == .vae && model.vaeProblem($0) == nil
+        }
+    }
+
+    /// Installed embeddings made for the selected model's text encoder.
+    var compatibleEmbeddings: [RunnableModel] {
+        guard let model = selectedModel else { return [] }
+        let chosen = Set((request.embeddings ?? []).map(\.id))
+        return appState.library.models.compactMap(RunnableModel.init).filter {
+            $0.profile.category == .embedding && model.embeddingProblem($0) == nil && !chosen.contains($0.id)
+        }
+    }
+
+    /// Installed ControlNets made for the selected model's family.
+    var compatibleControlNets: [RunnableModel] {
+        guard let model = selectedModel else { return [] }
+        return appState.library.models.compactMap(RunnableModel.init).filter {
+            $0.profile.category == .controlNet && model.controlNetProblem($0) == nil
+        }
+    }
+
+    var supportsControlNet: Bool {
+        selectedModel.map { ImageFamilies.adapter(for: $0.architecture).supportsControlNet } ?? false
+    }
+
+    /// The guide image chosen before a ControlNet (or kept when switching ControlNets).
+    var guideImage: URL?
+
+    /// Chooses the ControlNet (nil: none). Keeps the guide image.
+    func setControlNet(_ id: String?) {
+        guard let id, let controlNet = compatibleControlNets.first(where: { $0.id == id }) else {
+            request.control = nil
+            return
+        }
+        let image = request.control?.image ?? guideImage
+        guard let image else {
+            pendingControlNetID = id
+            return
+        }
+        request.control = ControlSelection(id: controlNet.id, name: controlNet.name, folder: controlNet.folder, image: image,
+                                           strength: request.control?.strength ?? 1, detectEdges: request.control?.detectEdges ?? true,
+                                           sizeBytes: controlNet.variant.diskBytes)
+    }
+
+    /// A ControlNet chosen before its guide image.
+    var pendingControlNetID: String?
+    var selectedControlNetID: String? { request.control?.id ?? pendingControlNetID }
+
+    func setGuideImage(_ url: URL) {
+        guideImage = Self.keepCopy(of: url)
+        if request.control != nil {
+            request.control?.image = guideImage!
+        } else if let pending = pendingControlNetID {
+            pendingControlNetID = nil
+            setControlNet(pending)
+        }
+    }
+
+    func clearGuide() {
+        request.control = nil
+        guideImage = nil
+        pendingControlNetID = nil
+    }
+
+    var supportsAddOns: Bool {
+        guard let model = selectedModel else { return false }
+        let family = ImageFamilies.adapter(for: model.architecture)
+        return family.supportsVAESwap || family.supportsEmbeddings
     }
 
     // MARK: Memory
@@ -81,6 +157,20 @@ final class ImageGenerationViewModel {
             estimate.recommendedBytes += loraBytes
             estimate.minimumBytes += loraBytes
             estimate.lines.insert(EstimateLine(label: "LoRAs (\(request.loras.count))", bytes: loraBytes), at: max(0, estimate.lines.count - 2))
+        }
+        // A ControlNet is loaded beside the model.
+        if let control = request.control, control.sizeBytes > 0 {
+            estimate.weightsBytes += control.sizeBytes
+            estimate.recommendedBytes += control.sizeBytes
+            estimate.minimumBytes += control.sizeBytes
+            estimate.lines.insert(EstimateLine(label: "ControlNet (\(control.name))", bytes: control.sizeBytes), at: max(0, estimate.lines.count - 2))
+        }
+        // A standalone VAE is loaded beside the model's own.
+        if let vae = request.vae, vae.sizeBytes > 0 {
+            estimate.weightsBytes += vae.sizeBytes
+            estimate.recommendedBytes += vae.sizeBytes
+            estimate.minimumBytes += vae.sizeBytes
+            estimate.lines.insert(EstimateLine(label: "VAE (\(vae.name))", bytes: vae.sizeBytes), at: max(0, estimate.lines.count - 2))
         }
         return estimate
     }
@@ -101,8 +191,21 @@ final class ImageGenerationViewModel {
     /// Shown under the seed field; blocks Generate until fixed.
     var seedError: String? { SeedInput.error(seedText, random: randomSeed) }
 
+    /// A standalone VAE and embeddings are files on this Mac; cloud runs don't take them yet.
+    var cloudAddOnProblem: String? {
+        guard cloudRun.target == .cloud, request.vae != nil || !(request.embeddings ?? []).isEmpty || request.control != nil else { return nil }
+        return "A custom VAE, embeddings and ControlNets run on this Mac only. Remove them or run on This Mac."
+    }
+
+    /// A ControlNet needs a guide image, and can't be combined with a start image yet.
+    var guideProblem: String? {
+        if pendingControlNetID != nil && request.control == nil { return "Choose a guide image for the ControlNet, or turn it off." }
+        if request.control != nil && request.initImage != nil { return "Use either a start image or a guide image, not both." }
+        return nil
+    }
+
     var canGenerate: Bool {
-        selectedModel != nil && seedError == nil && (engineReady || cloudRun.target == .cloud)
+        selectedModel != nil && seedError == nil && cloudAddOnProblem == nil && guideProblem == nil && (engineReady || cloudRun.target == .cloud)
             && (support == .supported || cloudRun.target == .cloud)
             && !request.prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
@@ -116,6 +219,8 @@ final class ImageGenerationViewModel {
         if local, case .unsupported? = support { return "This model can\u{2019}t run on this Mac. Choose another model." }
         if request.prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return "Enter a prompt to generate." }
         if let seedError { return seedError }
+        if let cloudAddOnProblem { return cloudAddOnProblem }
+        if let guideProblem { return guideProblem }
         if estimate == nil { return "Checking how much memory this needs\u{2026}" }
         return canGenerate ? nil : "Not ready to generate yet."
     }
@@ -182,6 +287,14 @@ final class ImageGenerationViewModel {
         selectedRecordID = nil
     }
 
+    /// Opens these settings as a workflow in Workflow Studio (Phase 5).
+    func openAsWorkflow() {
+        guard let model = selectedModel else { return }
+        var job = request
+        job.seed = randomSeed ? nil : SeedInput.value(seedText, random: false)
+        appState.workflowSession.openNew(ImageGraph.workflow(for: job, model: model, name: GalleryCommands.workflowName(for: job.prompt)))
+    }
+
     func cancelCurrent() {
         if let current = appState.generationQueue.current(.image) { appState.generationQueue.cancel(current) }
     }
@@ -221,18 +334,55 @@ final class ImageGenerationViewModel {
         request.loras.removeAll { $0.id == id }
     }
 
+    /// Chooses a standalone VAE (nil: the model's own).
+    func setVAE(_ id: String?) {
+        guard let id, let vae = compatibleVAEs.first(where: { $0.id == id }) else {
+            request.vae = nil
+            return
+        }
+        request.vae = vae.vaeSelection
+    }
+
+    /// Adds an embedding and puts its word into the prompt (or what to avoid).
+    func addEmbedding(_ embedding: RunnableModel, negative: Bool) {
+        guard let selection = embedding.embeddingSelection else { return }
+        var list = request.embeddings ?? []
+        guard !list.contains(where: { $0.id == selection.id }) else { return }
+        list.append(selection)
+        request.embeddings = list
+        if negative {
+            if !request.negativePrompt.contains(selection.token) {
+                request.negativePrompt = request.negativePrompt.isEmpty ? selection.token : "\(request.negativePrompt), \(selection.token)"
+            }
+        } else if !request.prompt.contains(selection.token) {
+            request.prompt = request.prompt.isEmpty ? selection.token : "\(request.prompt), \(selection.token)"
+        }
+    }
+
+    func removeEmbedding(_ id: String) {
+        request.embeddings?.removeAll { $0.id == id }
+        if request.embeddings?.isEmpty == true { request.embeddings = nil }
+    }
+
     /// Copies the picture into ModelForge's inputs folder so reusing the
     /// settings later still works if the original moves.
     func setInitImage(_ url: URL) {
+        request.initImage = Self.keepCopy(of: url)
+    }
+
+    /// A copy in ModelForge's inputs folder (the original if copying fails).
+    static func keepCopy(of url: URL) -> URL {
         let folder = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("ModelForge/Inputs", isDirectory: true)
         try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        let copy = folder.appendingPathComponent("\(UUID().uuidString).\(url.pathExtension.isEmpty ? "png" : url.pathExtension)")
+        // The original name stays readable; a short suffix keeps copies apart.
+        let stem = url.deletingPathExtension().lastPathComponent
+        let copy = folder.appendingPathComponent("\(stem)-\(UUID().uuidString.prefix(6)).\(url.pathExtension.isEmpty ? "png" : url.pathExtension)")
         do {
             try FileManager.default.copyItem(at: url, to: copy)
-            request.initImage = copy
+            return copy
         } catch {
-            request.initImage = url
+            return url
         }
     }
 
@@ -249,8 +399,31 @@ final class ImageGenerationViewModel {
             selectedModelID = pending.modelID
         }
         request = pending.request
-        // LoRAs that were deleted since can't be reused.
+        // LoRAs, VAEs and embeddings that were deleted since can't be reused; say which.
+        var missing: [String] = request.loras.filter { !FileManager.default.fileExists(atPath: $0.path.path) }.map(\.name)
         request.loras.removeAll { !FileManager.default.fileExists(atPath: $0.path.path) }
+        if let vae = request.vae, !FileManager.default.fileExists(atPath: vae.folder.appendingPathComponent(vae.singleFile ?? "").path) {
+            missing.append(vae.name)
+            request.vae = nil
+        }
+        if let embeddings = request.embeddings {
+            missing += embeddings.filter { !FileManager.default.fileExists(atPath: $0.path.path) }.map(\.name)
+            request.embeddings = embeddings.filter { FileManager.default.fileExists(atPath: $0.path.path) }
+            if request.embeddings?.isEmpty == true { request.embeddings = nil }
+        }
+        if let control = request.control {
+            if !FileManager.default.fileExists(atPath: control.folder.path) {
+                missing.append(control.name)
+                request.control = nil
+            } else if !FileManager.default.fileExists(atPath: control.image.path) {
+                missing.append("the guide image")
+                request.control = nil
+            } else {
+                guideImage = control.image
+            }
+        }
+        reuseNotice = missing.isEmpty ? nil
+            : "Not installed any more, so left out: \(missing.joined(separator: ", "))."
         if let initImage = request.initImage, !FileManager.default.fileExists(atPath: initImage.path) {
             request.initImage = nil
         }
@@ -279,6 +452,9 @@ final class ImageGenerationViewModel {
         let keep = (request.prompt, request.negativePrompt, request.initImage, request.strength)
         request = .defaults(for: model)
         (request.prompt, request.negativePrompt, request.initImage, request.strength) = keep
-        // LoRAs and samplers are family-specific, so they reset with the model.
+        // LoRAs, samplers, VAEs, embeddings and ControlNets are family-specific, so they reset with
+        // the model (the guide picture is kept for the next ControlNet).
+        reuseNotice = nil
+        pendingControlNetID = nil
     }
 }

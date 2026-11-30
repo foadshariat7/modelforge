@@ -108,7 +108,30 @@ final class WorkflowRunController {
                 return "\(title): \(spec.model.name) needs about \(ByteFormatting.estimate(bytes)), but this Mac has \(ByteFormatting.string(budget.usableBytes)) for AI models, so it will probably fail or be very slow. Try a smaller size or fewer frames."
             }
         }
-        return nil
+        return fineNodeMemoryWarning(for: document, budget: budget)
+    }
+
+    /// Fine-grained graphs keep every model they sample with loaded until the run ends (a base
+    /// and its refiner, for example), so their estimates add up (Phase 5).
+    private func fineNodeMemoryWarning(for document: WorkflowDocument, budget: MemoryBudget) -> String? {
+        var models: [String: RunnableModel] = [:]
+        for node in document.nodes where node.type == ImageNodes.sample {
+            if let spec = spec(for: node.id, in: document) { models[spec.model.id] = spec.model }
+        }
+        guard models.count > 1 else {
+            guard let model = models.values.first else { return nil }
+            let estimate = MemoryEstimator.estimate(variant: model.variant, architecture: model.architecture, mediaKind: .image,
+                                                    settings: .defaults(for: model.architecture, mediaKind: .image, modelName: model.name))
+            guard budget.tier(for: estimate) == .insufficient else { return nil }
+            return "\(model.name) needs about \(ByteFormatting.estimate(estimate.recommendedBytes)), but this Mac has \(ByteFormatting.string(budget.usableBytes)) for AI models, so it will probably fail or be very slow."
+        }
+        let total = models.values.reduce(UInt64(0)) { sum, model in
+            sum + MemoryEstimator.estimate(variant: model.variant, architecture: model.architecture, mediaKind: .image,
+                                           settings: .defaults(for: model.architecture, mediaKind: .image, modelName: model.name)).recommendedBytes
+        }
+        guard budget.tier(forRequiredBytes: total) == .insufficient else { return nil }
+        let names = models.values.map(\.name).sorted().joined(separator: " and ")
+        return "This workflow keeps \(names) loaded together: about \(ByteFormatting.estimate(total)), but this Mac has \(ByteFormatting.string(budget.usableBytes)) for AI models, so it will probably fail or be very slow."
     }
 
     private func needsEngine(_ document: WorkflowDocument) -> Bool {
@@ -166,11 +189,19 @@ final class WorkflowRunController {
         if stopRequested { runner.cancel() }
 
         let folder = runsRoot.appendingPathComponent(context.recordID.uuidString, isDirectory: true)
+        let outcome: Result<WorkflowRunResult, Error>
         do {
-            let result = try await runner.run(document, plan: plan, outputDirectory: runsRoot, workflowFolder: workflowFolder,
-                                              runID: context.recordID) { [weak self] event in
+            outcome = .success(try await runner.run(document, plan: plan, outputDirectory: runsRoot, workflowFolder: workflowFolder,
+                                                    runID: context.recordID) { [weak self] event in
                 self?.apply(event)
-            }
+            })
+        } catch {
+            outcome = .failure(error)
+        }
+        // Whatever happened, the engine lets go of this run's objects and of the engine itself.
+        await engine.endRun(context.recordID)
+        do {
+            let result = try outcome.get()
             for (id, received) in result.outputs {
                 let files = received.values.flatMap { value -> [URL] in if case .media(let urls, _) = value { return urls } else { return [] } }
                 if !files.isEmpty { nodes[id]?.files = files }

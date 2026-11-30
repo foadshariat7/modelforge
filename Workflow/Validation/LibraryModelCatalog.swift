@@ -7,9 +7,20 @@ extension StaticModelCatalog {
     static func library(_ library: ModelLibrary, backend: any InferenceBackend) -> StaticModelCatalog {
         StaticModelCatalog(models: library.models.compactMap { installed in
             guard let runnable = RunnableModel(installed) else { return nil }
-            return WorkflowModelInfo(id: runnable.id, name: runnable.name, architecture: runnable.architecture,
+            let profile = runnable.profile
+            var taskSupport: [ModelTask: BackendSupport] = [:]
+            let addOn = runnable.isLoRA || profile.category.isAddOn
+            if let engine = backend as? PyTorchBackend, !addOn {
+                for task in profile.tasks { taskSupport[task] = engine.support(for: runnable, task: task) }
+            }
+            return WorkflowModelInfo(id: runnable.id, name: runnable.name,
+                                     architecture: runnable.isLoRA ? runnable.loraBase : runnable.architecture,
                                      mediaKind: runnable.mediaKind, task: runnable.task, isLoRA: runnable.isLoRA,
-                                     support: runnable.isLoRA ? .supported : backend.support(for: runnable))
+                                     support: addOn ? .supported : backend.support(for: runnable),
+                                     category: runnable.isLoRA ? .lora : profile.category, tasks: runnable.isLoRA ? [] : profile.tasks,
+                                     taskSupport: taskSupport,
+                                     baseArchitecture: runnable.isLoRA ? nil : profile.baseArchitecture,
+                                     videoVariant: runnable.mediaKind == .video && !addOn ? VideoFamilies.variant(for: runnable) : nil)
         })
     }
 }

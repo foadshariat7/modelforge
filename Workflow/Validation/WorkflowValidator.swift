@@ -12,6 +12,16 @@ nonisolated struct WorkflowModelInfo: Equatable, Sendable {
     var isLoRA: Bool
     /// The engine's own verdict for this model on this Mac.
     var support: BackendSupport
+    /// What the file is (Phase 4): VAEs, text encoders and the like can't be loaded as a model.
+    var category: ModelCategory = .checkpoint
+    /// Everything the model can do, when known (a TI2V model: text and image to video).
+    var tasks: [ModelTask] = []
+    /// The engine's verdict per task, where it differs from `support`.
+    var taskSupport: [ModelTask: BackendSupport] = [:]
+    /// Add-ons (VAEs, embeddings): the family they were made for, when known.
+    var baseArchitecture: ModelArchitecture?
+    /// Video models: the variant, whose rules decide LoRAs and video to video (Phase 6).
+    var videoVariant: VideoVariant?
 }
 
 /// Looks up installed models by id.
@@ -36,6 +46,8 @@ nonisolated struct ValidationIssue: Equatable, Sendable, CustomStringConvertible
         case cycle, noOutput
         case modelNotInstalled, modelUnsupported, wrongModelKind, wrongModelTask, loraMismatch
         case loraNotSupported, extraImagesIgnored
+        /// Fine-grained image nodes (Phase 5).
+        case fineNodesUnsupported, familyMismatch, latentNotSampled
     }
 
     var severity: Severity
@@ -103,7 +115,8 @@ nonisolated struct WorkflowValidator: Sendable {
                                 message: "Nothing is saved or previewed. Add a Save or Preview node to keep the result."))
         }
         issues += engineLimitIssues(document)
-        if catalog != nil { issues += modelIssues(document) }
+        issues += latentIssues(document)
+        if catalog != nil { issues += modelIssues(document) + fineNodeIssues(document) }
         // Several generation nodes can share one model chain; report each problem once.
         var unique: [ValidationIssue] = []
         for issue in issues where !unique.contains(issue) { unique.append(issue) }
@@ -154,6 +167,9 @@ nonisolated struct WorkflowValidator: Sendable {
             return value.assetValue == nil ? "choose a file for \(parameter.name)." : nil
         case .model:
             guard let id = value.stringValue, !id.isEmpty else { return "choose a model for \(parameter.name)." }
+            return nil
+        case .component(let category):
+            guard let id = value.stringValue, !id.isEmpty else { return "choose \(category.phrase) for \(parameter.name)." }
             return nil
         }
     }
@@ -273,6 +289,25 @@ nonisolated struct WorkflowValidator: Sendable {
         return nil
     }
 
+    /// The Load Model node behind an input, following Apply LoRA (model) and Load Embedding
+    /// (text encoder) chains. Nil when the input isn't connected to one.
+    static func loader(feeding node: NodeID, port: String, in document: WorkflowDocument) -> WorkflowNode? {
+        var current = node
+        var port = port
+        var visited = Set<NodeID>()
+        while visited.insert(current).inserted {
+            guard let edge = document.incoming(current).first(where: { $0.to.port == port }),
+                  let upstream = document.node(edge.from.node) else { return nil }
+            switch upstream.type {
+            case BuiltInNodes.loadModel: return upstream
+            case BuiltInNodes.applyLoRA: current = upstream.id; port = "model"
+            case ImageNodes.loadEmbedding: current = upstream.id; port = "textEncoder"
+            default: return nil
+            }
+        }
+        return nil
+    }
+
     private func modelIssues(_ document: WorkflowDocument) -> [ValidationIssue] {
         guard let catalog else { return [] }
         var issues: [ValidationIssue] = []
@@ -288,6 +323,9 @@ nonisolated struct WorkflowValidator: Sendable {
             if model.isLoRA {
                 issues.append(.init(severity: .error, code: .wrongModelKind,
                                     message: "\(model.name) is a LoRA. Load a base model here and add the LoRA with Apply LoRA.", node: node.id, port: "model"))
+            } else if !model.category.isBaseModel {
+                issues.append(.init(severity: .error, code: .wrongModelKind,
+                                    message: "\(model.name) is \(model.category.phrase), not a model. Choose a model here.", node: node.id, port: "model"))
             } else if case .unsupported(let reason) = model.support {
                 issues.append(.init(severity: .error, code: .modelUnsupported, message: "\(model.name): \(reason)", node: node.id, port: "model"))
             }
@@ -303,10 +341,18 @@ nonisolated struct WorkflowValidator: Sendable {
                 issues.append(.init(severity: .error, code: .wrongModelKind,
                                     message: "\(title) needs \(article(media)) \(media.rawValue) model, but \(model.name) makes \(kind.rawValue).",
                                     node: node.id, port: "model"))
-            } else if let task = definition.requiredTask, let modelTask = model.task, modelTask.mediaKind == task.mediaKind, modelTask != task {
+            } else if let task = definition.requiredTask, !model.tasks.isEmpty, !model.tasks.contains(task),
+                      model.tasks.contains(where: { $0.mediaKind == task.mediaKind }) {
+                let can = model.tasks.map(\.title).joined(separator: " and ")
+                issues.append(.init(severity: .error, code: .wrongModelTask,
+                                    message: "\(model.name) is a \(can.lowercased()) model; use it with the \(model.tasks[0].title) node instead of \(title).",
+                                    node: node.id, port: "model"))
+            } else if let task = definition.requiredTask, model.tasks.isEmpty, let modelTask = model.task, modelTask.mediaKind == task.mediaKind, modelTask != task {
                 issues.append(.init(severity: .error, code: .wrongModelTask,
                                     message: "\(model.name) is a \(modelTask.title.lowercased()) model; use it with the \(modelTask.title) node instead of \(title).",
                                     node: node.id, port: "model"))
+            } else if let task = definition.requiredTask, case .unsupported(let reason)? = model.taskSupport[task] {
+                issues.append(.init(severity: .error, code: .modelUnsupported, message: reason, node: node.id, port: "model"))
             }
             for lora in source.loras {
                 guard let loraID = lora.parameters["lora"]?.stringValue, !loraID.isEmpty else { continue }
@@ -328,18 +374,182 @@ nonisolated struct WorkflowValidator: Sendable {
         return issues
     }
 
+    // MARK: Fine-grained image nodes (Phase 5)
+
+    /// Where a latent comes from, following Upscale Latent back to Sample, Encode Image or Empty Latent.
+    private func latentOrigin(of node: NodeID, port: String = "latent", in document: WorkflowDocument) -> WorkflowNode? {
+        var current = node
+        var visited = Set<NodeID>()
+        while visited.insert(current).inserted {
+            guard let edge = document.incoming(current).first(where: { $0.to.port == (current == node ? port : "latent") }),
+                  let upstream = document.node(edge.from.node) else { return nil }
+            if upstream.type == ImageNodes.upscaleLatent { current = upstream.id; continue }
+            return upstream
+        }
+        return nil
+    }
+
+    /// Decode needs a latent that went through Sample (or Encode Image).
+    private func latentIssues(_ document: WorkflowDocument) -> [ValidationIssue] {
+        document.nodes.filter { $0.type == ImageNodes.decode }.compactMap { node in
+            guard latentOrigin(of: node.id, in: document)?.type == ImageNodes.emptyLatent else { return nil }
+            return .init(severity: .error, code: .latentNotSampled,
+                         message: "\(name(node, registry.definition(node.type))): this latent is still empty noise. Connect it through Sample first.",
+                         node: node.id, port: "latent")
+        }
+    }
+
+    /// The family of the model loaded by a Load Model node.
+    private func family(of loader: WorkflowNode?) -> ModelArchitecture? {
+        guard let id = loader?.parameters["model"]?.stringValue, let model = catalog?.model(id: id), !model.isLoRA else { return nil }
+        return model.architecture
+    }
+
+    /// The family a VAE input decodes for: its Load Model's family, or a Load VAE file's family.
+    private func vaeFamily(feeding node: NodeID, in document: WorkflowDocument) -> (family: ModelArchitecture, name: String)? {
+        guard let edge = document.incoming(node).first(where: { $0.to.port == "vae" }), let upstream = document.node(edge.from.node) else { return nil }
+        if upstream.type == BuiltInNodes.loadModel, let family = family(of: upstream) {
+            return (family, catalog?.model(id: upstream.parameters["model"]?.stringValue ?? "")?.name ?? "the model")
+        }
+        if upstream.type == ImageNodes.loadVAE, let id = upstream.parameters["vae"]?.stringValue, let info = catalog?.model(id: id),
+           let base = info.baseArchitecture, base != .unknown {
+            return (base, info.name)
+        }
+        return nil
+    }
+
+    /// The family of a latent: the model that sampled it, or the VAE that encoded it.
+    private func latentFamily(of node: NodeID, in document: WorkflowDocument) -> ModelArchitecture? {
+        guard let origin = latentOrigin(of: node, in: document) else { return nil }
+        switch origin.type {
+        case ImageNodes.sample: return family(of: Self.modelSource(for: origin.id, in: document, registry: registry)?.loader)
+        case ImageNodes.encodeImage: return vaeFamily(feeding: origin.id, in: document)?.family
+        default: return nil
+        }
+    }
+
+    /// The Encode Prompt node behind a conditioning input (through Apply ControlNet).
+    private func promptEncoder(feeding node: NodeID, port: String, in document: WorkflowDocument) -> WorkflowNode? {
+        var current = node
+        var port = port
+        var visited = Set<NodeID>()
+        while visited.insert(current).inserted {
+            guard let edge = document.incoming(current).first(where: { $0.to.port == port }), let upstream = document.node(edge.from.node) else { return nil }
+            if upstream.type == ImageNodes.encodePrompt { return upstream }
+            guard upstream.type == ImageNodes.applyControlNet else { return nil }
+            current = upstream.id
+            port = "conditioning"
+        }
+        return nil
+    }
+
+    private func fineNodeIssues(_ document: WorkflowDocument) -> [ValidationIssue] {
+        guard let catalog else { return [] }
+        var issues: [ValidationIssue] = []
+        for node in document.nodes {
+            let title = name(node, registry.definition(node.type))
+            switch node.type {
+            case ImageNodes.loadVAE, ImageNodes.loadEmbedding:
+                let port = node.type == ImageNodes.loadVAE ? "vae" : "embedding"
+                let wanted: ModelCategory = node.type == ImageNodes.loadVAE ? .vae : .embedding
+                guard let id = node.parameters[port]?.stringValue, !id.isEmpty else { continue }
+                guard let info = catalog.model(id: id) else {
+                    issues.append(.init(severity: .error, code: .modelNotInstalled,
+                                        message: "\u{201C}\(id)\u{201D} isn\u{2019}t in your Library. Choose another in \(title).", node: node.id, port: port))
+                    continue
+                }
+                if info.category != wanted {
+                    issues.append(.init(severity: .error, code: .wrongModelKind,
+                                        message: "\(info.name) is \(info.category.phrase), not \(wanted.phrase).", node: node.id, port: port))
+                } else if wanted == .embedding,
+                          let model = family(of: Self.loader(feeding: node.id, port: "textEncoder", in: document)),
+                          let problem = ModelCompatibility.embeddingCheck(name: info.name, base: info.baseArchitecture, model: model) {
+                    issues.append(.init(severity: .error, code: .familyMismatch, message: "\(title): \(problem)", node: node.id, port: port))
+                }
+
+            case ImageNodes.sample:
+                guard let model = family(of: Self.modelSource(for: node.id, in: document, registry: registry)?.loader) else { continue }
+                if !ImageFamilies.adapter(for: model).supportsFineNodes {
+                    let families = ImageFamilies.fineNodeFamilies.map(\.title).joined(separator: ", ")
+                    issues.append(.init(severity: .error, code: .fineNodesUnsupported,
+                                        message: "\(title): fine-grained nodes support \(families) models so far, not \(model.title). Use Text to Image for this model.",
+                                        node: node.id, port: "model"))
+                    continue
+                }
+                for port in ["positive", "negative"] {
+                    guard let encoder = promptEncoder(feeding: node.id, port: port, in: document),
+                          let encoded = family(of: Self.loader(feeding: encoder.id, port: "textEncoder", in: document)),
+                          encoded != model else { continue }
+                    issues.append(.init(severity: .error, code: .familyMismatch,
+                                        message: "\(name(encoder, registry.definition(encoder.type))) uses the \(encoded.title) text encoder, but \(title)\u{2019}s model is \(model.title). Encode the prompt with the same model.",
+                                        node: node.id, port: port))
+                }
+                if let edge = document.incoming(node.id).first(where: { $0.to.port == "positive" }),
+                   document.node(edge.from.node)?.type == ImageNodes.applyControlNet,
+                   let origin = latentOrigin(of: node.id, in: document), origin.type != ImageNodes.emptyLatent {
+                    issues.append(.init(severity: .error, code: .familyMismatch,
+                                        message: "\(title): a ControlNet guides Sample from an Empty Latent only so far, not when refining a latent.",
+                                        node: node.id, port: "latent"))
+                }
+                if let latent = latentFamily(of: node.id, in: document), !ModelCompatibility.latentFits(latent: latent, vae: model) {
+                    issues.append(.init(severity: .error, code: .familyMismatch,
+                                        message: "\(title): this latent was made by a \(latent.title) model, which \(model.title) can\u{2019}t refine.",
+                                        node: node.id, port: "latent"))
+                }
+
+            case ImageNodes.applyControlNet:
+                guard let id = node.parameters["controlnet"]?.stringValue, !id.isEmpty else { continue }
+                guard let info = catalog.model(id: id) else {
+                    issues.append(.init(severity: .error, code: .modelNotInstalled,
+                                        message: "\u{201C}\(id)\u{201D} isn\u{2019}t in your Library. Choose another in \(title).", node: node.id, port: "controlnet"))
+                    continue
+                }
+                if info.category != .controlNet {
+                    issues.append(.init(severity: .error, code: .wrongModelKind,
+                                        message: "\(info.name) is \(info.category.phrase), not a ControlNet.", node: node.id, port: "controlnet"))
+                } else if let encoder = promptEncoder(feeding: node.id, port: "conditioning", in: document),
+                          let model = family(of: Self.loader(feeding: encoder.id, port: "textEncoder", in: document)),
+                          let problem = ModelCompatibility.controlNetCheck(name: info.name, base: info.baseArchitecture, model: model) {
+                    issues.append(.init(severity: .error, code: .familyMismatch, message: "\(title): \(problem)", node: node.id, port: "controlnet"))
+                }
+
+            case ImageNodes.decode, ImageNodes.encodeImage:
+                guard let vae = vaeFamily(feeding: node.id, in: document) else { continue }
+                if node.type == ImageNodes.decode, let latent = latentFamily(of: node.id, in: document),
+                   !ModelCompatibility.latentFits(latent: latent, vae: vae.family) {
+                    issues.append(.init(severity: .error, code: .familyMismatch,
+                                        message: "\(title): the latent comes from a \(latent.title) model, but \(vae.name)\u{2019}s VAE is for \(vae.family.title).",
+                                        node: node.id, port: "vae"))
+                }
+            default:
+                continue
+            }
+        }
+        return issues
+    }
+
     /// What the engine can't do yet, independent of which models are installed.
     private func engineLimitIssues(_ document: WorkflowDocument) -> [ValidationIssue] {
         var issues: [ValidationIssue] = []
         for node in document.nodes {
             guard let definition = registry.definition(node.type) else { continue }
             let title = name(node, definition)
-            // The engine applies LoRAs to image models only.
+            // LoRAs: image models, and video models whose variant takes them (Phase 6).
             if let media = definition.requiredMedia, media != .image,
-               let source = Self.modelSource(for: node.id, in: document, registry: registry), let lora = source.loras.first {
+               let source = Self.modelSource(for: node.id, in: document, registry: registry), let lora = source.loras.first,
+               !(media == .video && Self.videoRules(source.loader, catalog: catalog)?.supportsLoRA == true) {
                 issues.append(.init(severity: .error, code: .loraNotSupported,
-                                    message: "LoRAs work with image models only for now. Remove Apply LoRA before \(title).",
+                                    message: media == .video
+                                        ? "This video model can\u{2019}t use LoRAs. Remove Apply LoRA before \(title)."
+                                        : "LoRAs work with image and video models only. Remove Apply LoRA before \(title).",
                                     node: lora.id, port: "model"))
+            }
+            // Video to video: only variants that can restyle a clip (Phase 6).
+            if node.type == BuiltInNodes.videoToVideo, let source = Self.modelSource(for: node.id, in: document, registry: registry),
+               let rules = Self.videoRules(source.loader, catalog: catalog), !rules.supportsVideoToVideo {
+                issues.append(.init(severity: .error, code: .modelUnsupported,
+                                    message: "\(title): \(rules.variant.title) can\u{2019}t restyle a video. Video to video works with Wan 2.1 and LTX-Video 0.9.5 or later.",
+                                    node: node.id, port: "model"))
             }
             // Several pictures into a single start image: only the first is used.
             for edge in document.incoming(node.id) {
@@ -356,6 +566,12 @@ nonisolated struct WorkflowValidator: Sendable {
             }
         }
         return issues
+    }
+
+    /// The variant rules of the video model a Load Model node loads, when the catalog knows it.
+    static func videoRules(_ loader: WorkflowNode, catalog: (any WorkflowModelCatalog)?) -> VideoRules? {
+        guard let id = loader.parameters["model"]?.stringValue, let variant = catalog?.model(id: id)?.videoVariant else { return nil }
+        return VideoFamilies.rules(variant)
     }
 
     private func article(_ media: MediaKind) -> String { media == .image || media == .audio ? "an" : "a" }

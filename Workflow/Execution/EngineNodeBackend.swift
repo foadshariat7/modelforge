@@ -37,29 +37,70 @@ final class WorkflowRunContext {
 
 /// Runs model and generation nodes on the app's engine, through the shared `GenerationQueue`:
 /// the same path, memory owner, training lock and calibration as the Image, Video and Audio
-/// screens. Load Model and Apply LoRA return handles to a `ModelSpec`; each generation node
-/// becomes one queue job whose result comes back unsaved (Save nodes decide what reaches the
+/// screens. Load Model and Apply LoRA return handles to a `ModelSpec`; each coarse generation
+/// node becomes one queue job whose result comes back unsaved (Save nodes decide what reaches the
 /// Gallery).
+///
+/// Fine-grained image nodes (Phase 5, `ImageNodes`) run on the engine's object store instead: the
+/// first one makes the run hold the engine (`GenerationQueue.acquireEngine`), encoded prompts and
+/// latents stay in the worker as run objects, and the run lets go of the engine when it ends.
 @MainActor
 final class EngineNodeBackend: NodeExecutionBackend {
     let id = "engine"
-    static let handled: Set<NodeTypeID> = WorkflowRequestBuilder.generationTypes.union([BuiltInNodes.loadModel, BuiltInNodes.applyLoRA])
+    static let handled: Set<NodeTypeID> = WorkflowRequestBuilder.generationTypes
+        .union([BuiltInNodes.loadModel, BuiltInNodes.applyLoRA]).union(ImageNodes.engineTypes)
 
-    private let queue: GenerationQueue
-    private let resolveModel: (String) -> RunnableModel?
+    /// What a handle refers to.
+    enum Object {
+        case model(ModelSpec)
+        case textEncoder(ModelSpec)
+        case vae(VAESource)
+        case conditioning(worker: String, family: ModelArchitecture, text: String, control: ControlSelection?)
+        case latent(LatentRef)
+    }
+
+    enum VAESource: Equatable {
+        /// The model's own VAE.
+        case model(ModelSpec)
+        case standalone(VAESelection, RunnableModel)
+    }
+
+    /// A latent: either a size waiting for Sample, or a result in the engine.
+    struct LatentRef {
+        var worker: String?
+        var width: Int
+        var height: Int
+        var count: Int
+        var family: ModelArchitecture?
+        /// What made it, for the picture's settings when it is decoded.
+        var model: RunnableModel?
+        var request: ImageGenerationRequest?
+    }
+
+    let queue: GenerationQueue
+    let resolveModel: (String) -> RunnableModel?
+    /// The engine for fine-grained nodes (the app's PyTorch backend; tests script one).
+    var imageEngine: (any ImageNodeEngine)?
     /// Set for each run by whoever starts it.
     var context: WorkflowRunContext?
-    private var specs: [UUID: ModelSpec] = [:]
+    private var objects: [UUID: Object] = [:]
+    /// How many live graph values refer to each engine object.
+    private var workerReferences: [String: Int] = [:]
     private var running: GenerationQueue.Job?
-    private var cancelRequested = false
+    var cancelRequested = false
+    /// The run holding the engine for its fine-grained nodes.
+    var holding: UUID?
+    var waitingForEngine: UUID?
 
     init(queue: GenerationQueue, resolveModel: @escaping (String) -> RunnableModel?) {
         self.queue = queue
         self.resolveModel = resolveModel
     }
 
-    /// Model specs still held (tests check that a run frees them all).
-    var liveSpecCount: Int { specs.count }
+    /// Objects still held (tests check that a run frees them all).
+    var liveSpecCount: Int { objects.count }
+    /// Whether this run holds the engine now (tests).
+    var isHoldingEngine: Bool { holding != nil }
 
     func canExecute(_ definition: NodeDefinition) -> Bool { Self.handled.contains(definition.id) }
 
@@ -71,7 +112,10 @@ final class EngineNodeBackend: NodeExecutionBackend {
             guard let model = resolveModel(id), !model.isLoRA else {
                 throw NodeExecutionError.message("The chosen model isn\u{2019}t installed any more. Choose another in Load Model.")
             }
-            return ["model": .handle(store(ModelSpec(model: model)))]
+            let spec = ModelSpec(model: model)
+            return ["model": .handle(store(.model(spec), .model)),
+                    "textEncoder": .handle(store(.textEncoder(spec), .textEncoder)),
+                    "vae": .handle(store(.vae(.model(spec)), .vae))]
 
         case BuiltInNodes.applyLoRA:
             guard let base = spec(invocation.inputs["model"]) else { throw NodeExecutionError.message("Connect a model.") }
@@ -81,7 +125,10 @@ final class EngineNodeBackend: NodeExecutionBackend {
             var next = base
             next.loras.append(LoRASelection(id: lora.id, name: lora.name, path: file, weight: invocation.number("weight") ?? 1,
                                             sizeBytes: lora.variant.diskBytes))
-            return ["model": .handle(store(next))]
+            return ["model": .handle(store(.model(next), .model))]
+
+        case let type where ImageNodes.engineTypes.contains(type):
+            return try await executeImageNode(invocation, progress: progress)
 
         default:
             return try await generate(invocation, progress: progress)
@@ -89,12 +136,39 @@ final class EngineNodeBackend: NodeExecutionBackend {
     }
 
     func release(_ handles: [ValueHandle]) async {
-        for handle in handles { specs[handle.object] = nil }
+        var workerHandles: [String] = []
+        for handle in handles {
+            guard let object = objects.removeValue(forKey: handle.object), let worker = Self.worker(of: object) else { continue }
+            // Several graph values can share one engine object (Apply ControlNet keeps the
+            // encoded prompt): it is freed when the last of them is.
+            let count = (workerReferences[worker] ?? 1) - 1
+            if count <= 0 {
+                workerReferences[worker] = nil
+                workerHandles.append(worker)
+            } else {
+                workerReferences[worker] = count
+            }
+        }
+        if !workerHandles.isEmpty { await imageEngine?.releaseObjects(workerHandles) }
     }
 
     func cancel() {
         cancelRequested = true
         if let running { queue.cancel(running) }
+        if let waitingForEngine { queue.releaseEngine(runID: waitingForEngine) }
+        if holding != nil { imageEngine?.cancel() }
+    }
+
+    /// Called when a run ends (finished, failed or stopped): frees what the engine still holds
+    /// for it and lets go of the engine.
+    func endRun(_ runID: UUID) async {
+        objects = [:]
+        workerReferences = [:]
+        guard holding == runID || waitingForEngine == runID else { return }
+        if holding == runID { await imageEngine?.endRun(runID) }
+        queue.releaseEngine(runID: runID)
+        holding = nil
+        waitingForEngine = nil
     }
 
     // MARK: Generation
@@ -114,18 +188,7 @@ final class EngineNodeBackend: NodeExecutionBackend {
                                     origin: origin, destination: .caller, outputDirectory: folder) { finished in
                 continuation.resume(returning: finished)
             }
-            job.onEvent = { event in
-                switch event {
-                case .startingEngine: progress(.status("Starting the engine"))
-                case .loadingModel: progress(.status("Loading \(modelName)"))
-                case .progress(let step, let total, let preview):
-                    progress(.step(step, of: total))
-                    if let preview { progress(.preview(preview)) }
-                case .phase(let phase): progress(.status(phase == "encoding" ? "Encoding the video" : "Decoding"))
-                case .status(let text): progress(.status(text))
-                case .memory: break
-                }
-            }
+            job.onEvent = Self.progressMapper(progress, modelName: modelName)
             if job.state == .queued, queue.current != nil { progress(.status("Waiting for the current generation to finish")) }
             running = job
             if cancelRequested { queue.cancel(job) }
@@ -147,16 +210,47 @@ final class EngineNodeBackend: NodeExecutionBackend {
         }
     }
 
-    // MARK: Specs
+    static func progressMapper(_ progress: @escaping @MainActor (NodeProgress) -> Void, modelName: String?) -> (GenerationEvent) -> Void {
+        { event in
+            switch event {
+            case .startingEngine: progress(.status("Starting the engine"))
+            case .loadingModel: progress(.status("Loading \(modelName ?? "the model")"))
+            case .progress(let step, let total, let preview):
+                progress(.step(step, of: total))
+                if let preview { progress(.preview(preview)) }
+            case .phase(let phase): progress(.status(phase == "encoding" ? "Encoding the video" : "Decoding"))
+            case .status(let text): progress(.status(text))
+            case .memory: break
+            }
+        }
+    }
 
-    private func store(_ spec: ModelSpec) -> ValueHandle {
-        let handle = ValueHandle(backend: id, type: .model)
-        specs[handle.object] = spec
+    // MARK: Objects
+
+    func store(_ object: Object, _ type: PortType) -> ValueHandle {
+        let handle = ValueHandle(backend: id, type: type)
+        objects[handle.object] = object
+        if let worker = Self.worker(of: object) { workerReferences[worker, default: 0] += 1 }
         return handle
     }
 
-    private func spec(_ value: WorkflowValue?) -> ModelSpec? {
+    private static func worker(of object: Object) -> String? {
+        switch object {
+        case .conditioning(let worker, _, _, _): return worker
+        case .latent(let latent): return latent.worker
+        default: return nil
+        }
+    }
+
+    func store(latent: LatentRef) -> ValueHandle { store(.latent(latent), .latent) }
+
+    func object(_ value: WorkflowValue?) -> Object? {
         guard let handle = value?.handle, handle.backend == id else { return nil }
-        return specs[handle.object]
+        return objects[handle.object]
+    }
+
+    private func spec(_ value: WorkflowValue?) -> ModelSpec? {
+        if case .model(let spec)? = object(value) { return spec }
+        return nil
     }
 }

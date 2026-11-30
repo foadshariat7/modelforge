@@ -65,7 +65,7 @@ struct ModelRowView: View {
                 let media = descriptor.task?.mediaKind ?? report.architecture.mediaKind
                 VStack(alignment: .trailing, spacing: 3) {
                     // Runtime support and memory are separate facts, shown separately.
-                    SupportLabel(prediction: SupportPrediction.predict(architecture: report.architecture, mediaKind: media,
+                    SupportLabel(prediction: SupportPrediction.predict(descriptor: descriptor, architecture: report.architecture, mediaKind: media,
                                                                        variant: summary.variant))
                     MemoryRequirementView(
                         estimate: summary.estimate, budget: budget,

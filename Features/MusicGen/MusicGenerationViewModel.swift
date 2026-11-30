@@ -46,7 +46,7 @@ final class MusicGenerationViewModel {
     // MARK: Models
 
     var availableModels: [RunnableModel] {
-        appState.library.models.compactMap(RunnableModel.init).filter { $0.mediaKind == .audio && !$0.isLoRA }
+        appState.library.models.compactMap(RunnableModel.init).filter { $0.mediaKind == .audio && $0.isSelectableBaseModel }
     }
 
     var selectedModel: RunnableModel? { availableModels.first { $0.id == selectedModelID } }

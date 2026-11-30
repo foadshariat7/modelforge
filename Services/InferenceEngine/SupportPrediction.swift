@@ -11,6 +11,22 @@ nonisolated enum SupportPrediction: Equatable, Sendable {
     static let videoFamilies: Set<ModelArchitecture> = [.wan, .ltxVideo, .ltx2, .cogVideoX, .hunyuanVideo]
     static let audioFamilies: Set<ModelArchitecture> = [.musicGen, .stableAudio, .audioLDM2]
 
+    /// With the source's metadata: the shared compatibility rules first (category, quantization,
+    /// experts), then the engine's layout rules.
+    static func predict(descriptor: ModelDescriptor, architecture: ModelArchitecture, mediaKind: MediaKind?,
+                        variant: WeightsVariant) -> SupportPrediction {
+        if !variant.isLoRA {
+            let profile = ModelProfiler.profile(ProfileInputs(descriptor: descriptor, variant: variant,
+                                                              id: descriptor.id + "#" + variant.id, architecture: architecture))
+            if let reason = ModelCompatibility.identityCheck(profile) { return .unsupported(reason) }
+            let layout = predict(architecture: architecture, mediaKind: mediaKind, variant: variant)
+            guard layout == .expected else { return layout }
+            if let reason = ModelCompatibility.quantizationCheck(profile) { return .unsupported(reason) }
+            return layout
+        }
+        return predict(architecture: architecture, mediaKind: mediaKind, variant: variant)
+    }
+
     static func predict(architecture: ModelArchitecture, mediaKind: MediaKind?, variant: WeightsVariant) -> SupportPrediction {
         if variant.isLoRA { return .unknown } // depends on the base model it's used with
         let isPipeline = variant.id == "pipeline"

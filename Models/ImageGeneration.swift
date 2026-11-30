@@ -24,10 +24,7 @@ nonisolated enum ImageScheduler: String, Codable, CaseIterable, Identifiable, Se
     }
 
     static func available(for architecture: ModelArchitecture) -> [ImageScheduler] {
-        switch architecture {
-        case .sd15, .sd2, .sdxl: return allCases
-        default: return [.default]
-        }
+        ImageFamilies.adapter(for: architecture).schedulers
     }
 }
 
@@ -41,6 +38,53 @@ nonisolated struct LoRASelection: Codable, Hashable, Identifiable, Sendable {
     /// Strength, typically 0–1 (negative values invert the effect).
     var weight: Double = 0.8
     /// Stored size, added to the memory estimate.
+    var sizeBytes: UInt64 = 0
+}
+
+/// A standalone VAE used instead of the model's own (Phase 5).
+nonisolated struct VAESelection: Codable, Hashable, Identifiable, Sendable {
+    /// Installed model id of the VAE.
+    var id: String
+    var name: String
+    /// The VAE's folder (a diffusers `vae` folder or the folder holding a single file).
+    var folder: URL
+    /// The weight file, for single-file VAEs.
+    var singleFile: String?
+    /// The family the VAE was made for (decides the config for single files).
+    var architecture: ModelArchitecture
+    var sizeBytes: UInt64 = 0
+}
+
+/// A textual-inversion embedding: used in a prompt through its token (Phase 5).
+nonisolated struct EmbeddingSelection: Codable, Hashable, Identifiable, Sendable {
+    /// Installed model id of the embedding.
+    var id: String
+    var name: String
+    var path: URL
+    /// The word that brings the embedding into a prompt (the file's name by default).
+    var token: String
+    var sizeBytes: UInt64 = 0
+
+    /// A token made from a file name: letters, digits, `-` and `_` only.
+    static func token(for name: String) -> String {
+        let allowed = name.unicodeScalars.map { CharacterSet.alphanumerics.contains($0) || $0 == "-" || $0 == "_" ? Character($0) : "_" }
+        let token = String(allowed).trimmingCharacters(in: CharacterSet(charactersIn: "_"))
+        return token.isEmpty ? "embedding" : token
+    }
+}
+
+/// A ControlNet guiding the picture with a guide image (Phase 5).
+nonisolated struct ControlSelection: Codable, Hashable, Sendable {
+    /// Installed model id of the ControlNet.
+    var id: String
+    var name: String
+    var folder: URL
+    /// The guide picture (copied into ModelForge's inputs folder).
+    var image: URL
+    /// How strongly it guides (diffusers' `controlnet_conditioning_scale`).
+    var strength: Double = 1.0
+    /// Turn the picture into Canny edges first (for Canny ControlNets).
+    var detectEdges = true
     var sizeBytes: UInt64 = 0
 }
 
@@ -60,20 +104,22 @@ nonisolated struct ImageGenerationRequest: Codable, Equatable, Sendable {
     var initImage: URL?
     /// How much to change the start image (0 = keep, 1 = ignore it).
     var strength: Double = 0.6
+    /// A standalone VAE instead of the model's own (Phase 5). Optional, like every field added
+    /// after the first release, so requests saved earlier still decode.
+    var vae: VAESelection?
+    /// Textual-inversion embeddings available to the prompts (Phase 5).
+    var embeddings: [EmbeddingSelection]?
+    /// A ControlNet and its guide image (Phase 5).
+    var control: ControlSelection?
 
-    /// Sensible starting settings per family.
+    /// Sensible starting settings per family (from `ImageFamilies`).
     static func defaults(for model: RunnableModel) -> ImageGenerationRequest {
         let size = EstimateSettings.defaults(for: model.architecture, mediaKind: .image, modelName: model.name)
-        var request = ImageGenerationRequest(prompt: "", width: size.width, height: size.height, steps: 25, guidance: 7.0)
-        switch model.architecture {
-        case .sd15, .sd2: request.steps = 25; request.guidance = 7.5
-        case .sdxl: request.steps = 30; request.guidance = 5.0
-        case .sd3: request.steps = 28; request.guidance = 7.0
-        case .flux1, .flux2: request.steps = 28; request.guidance = 3.5
-        default: break
-        }
+        let family = ImageFamilies.adapter(for: model.architecture)
+        var request = ImageGenerationRequest(prompt: "", width: size.width, height: size.height, steps: family.steps,
+                                             guidance: family.guidance)
         if model.isDistilled {
-            request.steps = model.architecture == .flux1 ? 4 : (model.architecture == .sdxl ? 4 : 1)
+            request.steps = family.distilledSteps
             request.guidance = 0
         }
         return request

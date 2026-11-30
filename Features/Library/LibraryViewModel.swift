@@ -8,6 +8,14 @@ final class LibraryViewModel {
     private(set) var lastChecked: Date?
     var errorMessage: String?
 
+    /// Quick-check results by model id (existence and sizes).
+    private(set) var integrity: [String: ModelIntegrity.Status] = [:]
+    /// Verify Files progress (0…1) by model id while it runs.
+    private(set) var verifying: [String: Double] = [:]
+    /// The last Verify Files outcome by model id, in words.
+    private(set) var verifyMessages: [String: String] = [:]
+    @ObservationIgnored private var verifyFlags: [String: CancellationFlag] = [:]
+
     @ObservationIgnored private let appState: AppState
 
     init(appState: AppState) {
@@ -68,5 +76,56 @@ final class LibraryViewModel {
         } catch {
             errorMessage = error.localizedDescription
         }
+    }
+
+    // MARK: File checks
+
+    /// Checks every installed model's files (existence and sizes) off the main actor.
+    func runQuickChecks() {
+        let items = appState.library.models.compactMap { model -> (String, URL, WeightsVariant)? in
+            model.variant.map { (model.id, model.folderURL, $0) }
+        }
+        Task.detached(priority: .utility) { [weak self] in
+            var results: [String: ModelIntegrity.Status] = [:]
+            for (id, folder, variant) in items { results[id] = ModelIntegrity.quickCheck(folder: folder, variant: variant) }
+            await MainActor.run { self?.integrity = results }
+        }
+    }
+
+    /// Re-hashes the model's files in the background, with progress and Cancel.
+    func verify(_ model: InstalledModel) {
+        guard verifying[model.id] == nil, let variant = model.variant else { return }
+        let id = model.id, folder = model.folderURL
+        let flag = CancellationFlag()
+        verifyFlags[id] = flag
+        verifying[id] = 0
+        verifyMessages[id] = nil
+        Task.detached(priority: .utility) { [weak self] in
+            let outcome: String
+            do {
+                let result = try ModelIntegrity.verify(folder: folder, variant: variant, progress: { value in
+                    Task { @MainActor in if self?.verifying[id] != nil { self?.verifying[id] = value } }
+                }, isCancelled: { flag.isSet })
+                if result.checked == 0 {
+                    outcome = "The source didn\u{2019}t publish checksums for these files, so only their presence and sizes can be checked."
+                } else if result.changed.isEmpty {
+                    outcome = "Verified: \(result.checked) file\(result.checked == 1 ? "" : "s") match the published checksums."
+                        + (result.withoutHash > 0 ? " \(result.withoutHash) had no checksum to compare." : "")
+                } else {
+                    outcome = "Changed since download: \(result.changed.joined(separator: ", ")). Download the model again to restore the original files."
+                }
+            } catch {
+                outcome = error.localizedDescription
+            }
+            await MainActor.run {
+                self?.verifying[id] = nil
+                self?.verifyFlags[id] = nil
+                self?.verifyMessages[id] = outcome
+            }
+        }
+    }
+
+    func cancelVerify(_ id: String) {
+        verifyFlags[id]?.set()
     }
 }

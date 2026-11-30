@@ -16,6 +16,11 @@ struct GalleryActions: View {
             if record.kind == .image {
                 Button("Animate in Video") { GalleryCommands.animate(record, appState: appState, navigate: navigate) }
             }
+            if record.kind == .video, let file = record.existingFiles.first {
+                Button("Restyle in Video") { GalleryCommands.restyle(file, prompt: record.prompt, appState: appState, navigate: navigate) }
+                Button("Export GIF\u{2026}") { GalleryCommands.exportGIF(file) }
+                Button("Extract Frames\u{2026}") { GalleryCommands.extractFrames(file) }
+            }
             Divider()
         }
         Button(GalleryCommands.copyTitle(records)) { GalleryCommands.copyFiles(records) }
@@ -42,6 +47,25 @@ enum GalleryCommands {
             appState.pendingVideoReuse = (record.modelID, request, record.id)
             navigate(.video)
         }
+    }
+
+    /// Opens Workflow Studio with a workflow that makes this picture again (Phase 5).
+    static func openAsWorkflow(_ record: GenerationRecord, appState: AppState, navigate: NavigateAction) {
+        guard let request = record.imageRequest, let installed = appState.library.model(id: record.modelID),
+              let model = RunnableModel(installed) else { return }
+        appState.workflowSession.openNew(ImageGraph.workflow(for: request, model: model, name: workflowName(for: record.prompt)))
+        navigate(.workflows)
+    }
+
+    static func canOpenAsWorkflow(_ record: GenerationRecord, appState: AppState) -> Bool {
+        record.kind == .image && record.imageRequest != nil && appState.library.model(id: record.modelID) != nil
+    }
+
+    /// "Workflow: a lighthouse on a cliff…"
+    static func workflowName(for prompt: String) -> String {
+        let trimmed = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "Picture Workflow" }
+        return "Workflow: " + (trimmed.count > 40 ? String(trimmed.prefix(40)) + "\u{2026}" : trimmed)
     }
 
     /// Opens the Video workspace with this picture as the start image.
@@ -80,6 +104,58 @@ enum GalleryCommands {
     }
 
     /// One item: a save panel. Several: choose a folder; names stay unique.
+    /// Opens the Video screen with this clip as the source for video to video (Phase 6).
+    static func restyle(_ file: URL, prompt: String, appState: AppState, navigate: NavigateAction) {
+        appState.pendingVideoSource = (file, prompt)
+        navigate(.video)
+    }
+
+    /// Saves a looping GIF of the clip (480 px wide, 12 fps). The clip itself is never changed.
+    static func exportGIF(_ file: URL) {
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = VideoFrames.unusedURL(next: file, extension: "gif").lastPathComponent
+        panel.allowedContentTypes = [.gif]
+        panel.message = "A looping GIF, 480 pixels wide at 12 frames per second."
+        guard panel.runModal() == .OK, let destination = panel.url else { return }
+        guard destination.standardizedFileURL != file.standardizedFileURL else { return }
+        Task {
+            do {
+                try? FileManager.default.removeItem(at: destination)
+                try await VideoFrames.exportGIF(file, to: destination)
+                NSWorkspace.shared.activateFileViewerSelecting([destination])
+            } catch {
+                showError("The GIF couldn\u{2019}t be made", error)
+            }
+        }
+    }
+
+    /// Writes every frame as a PNG into a new folder the person chooses.
+    static func extractFrames(_ file: URL) {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.canCreateDirectories = true
+        panel.prompt = "Extract"
+        panel.message = "Choose where to put the frames. They go in a new folder named after the clip."
+        guard panel.runModal() == .OK, let parent = panel.url else { return }
+        let folder = uniqueURL(parent.appendingPathComponent(file.deletingPathExtension().lastPathComponent + " frames"))
+        Task {
+            do {
+                let files = try await VideoFrames.extractFrames(file, to: folder)
+                NSWorkspace.shared.activateFileViewerSelecting(files.prefix(1).map { $0 })
+            } catch {
+                showError("The frames couldn\u{2019}t be extracted", error)
+            }
+        }
+    }
+
+    private static func showError(_ title: String, _ error: Error) {
+        let alert = NSAlert()
+        alert.messageText = title
+        alert.informativeText = error.localizedDescription
+        alert.runModal()
+    }
+
     static func export(_ records: [GenerationRecord]) {
         let files = records.flatMap(\.files).filter { FileManager.default.fileExists(atPath: $0.path) }
         guard !files.isEmpty else { return }

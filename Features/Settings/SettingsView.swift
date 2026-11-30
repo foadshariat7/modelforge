@@ -79,10 +79,47 @@ struct SettingsView: View {
                 Text("Reuse Hugging Face cache")
                 Text("Files already in ~/.cache/huggingface are linked instead of downloaded again, without using extra space.")
             }
+            if let progress = appState.modelMover.progress {
+                VStack(alignment: .leading, spacing: 4) {
+                    ProgressView(value: Double(progress.done), total: Double(max(progress.total, 1)))
+                    Text("Moving \(progress.current ?? "models")\u{2026} (\(progress.done) of \(progress.total))")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            } else if let result = appState.modelMover.lastResult {
+                Text(result).font(.caption).foregroundStyle(.secondary)
+            }
         } header: {
             Text("Storage")
         } footer: {
-            Text("New downloads go to this folder; models you already have stay where they are. You can choose a folder on an external drive.")
+            Text("New downloads go to this folder. When you change it, ModelForge offers to move the models you downloaded; linked models always stay where they are. You can choose a folder on an external drive.")
+                .foregroundStyle(.secondary)
+        }
+        Section {
+            ForEach(appState.linkedFolders.folders, id: \.self) { folder in
+                HStack {
+                    Image(systemName: "folder").foregroundStyle(.secondary).accessibilityHidden(true)
+                    Text((folder.path as NSString).abbreviatingWithTildeInPath).lineLimit(1).truncationMode(.middle).help(folder.path)
+                    Spacer()
+                    Button("Unlink") { appState.linkedFolders.remove(folder) }
+                        .help("Forget this folder\u{2019}s models. Its files aren\u{2019}t touched.")
+                }
+            }
+            HStack {
+                Button("Link a Folder\u{2026}") { chooseLinkedFolder() }
+                if !appState.linkedFolders.folders.isEmpty {
+                    Button(appState.linkedFolders.isScanning ? "Scanning\u{2026}" : "Rescan") {
+                        Task { await appState.linkedFolders.rescan() }
+                    }
+                    .disabled(appState.linkedFolders.isScanning)
+                }
+            }
+            if let result = appState.linkedFolders.lastResult {
+                Text(result).font(.caption).foregroundStyle(.secondary)
+            }
+        } header: {
+            Text("Linked folders")
+        } footer: {
+            Text("Use models you already have, for example a ComfyUI or Automatic1111 models folder, without copying them. ModelForge only reads these files: it never moves or deletes them.")
                 .foregroundStyle(.secondary)
         }
         Section {
@@ -191,9 +228,36 @@ struct SettingsView: View {
         panel.message = "Choose where ModelForge stores downloaded models."
         panel.directoryURL = appState.settings.storageDirectory.deletingLastPathComponent()
         if panel.runModal() == .OK, let url = panel.url {
-            // Installed models stay where they are (each records its own path);
-            // only new downloads go to the new folder.
+            let old = appState.settings.storageDirectory
             appState.settings.storageDirectory = url
+            offerToMove(from: old, to: url)
+        }
+    }
+
+    /// Offers to move the downloaded models to the new folder (copy, check, switch, old copy to the Trash).
+    private func offerToMove(from old: URL, to new: URL) {
+        let movable = appState.modelMover.movable(from: old)
+        guard !movable.isEmpty, old.standardizedFileURL != new.standardizedFileURL else { return }
+        let bytes = movable.reduce(Int64(0)) { $0 + max(0, $1.diskBytes) }
+        let alert = NSAlert()
+        alert.messageText = "Move \(movable.count) downloaded model\(movable.count == 1 ? "" : "s") to the new folder?"
+        alert.informativeText = "\(ByteFormatting.string(UInt64(bytes))) in all. Each model is copied and checked before its old copy goes to the Trash; if anything goes wrong, that model stays where it is. Linked models aren\u{2019}t moved. You can keep using ModelForge while this runs."
+        alert.addButton(withTitle: "Move Models")
+        alert.addButton(withTitle: "Leave Them")
+        if alert.runModal() == .alertFirstButtonReturn {
+            Task { await appState.modelMover.moveAll(from: old, to: new) }
+        }
+    }
+
+    private func chooseLinkedFolder() {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.allowsMultipleSelection = false
+        panel.prompt = "Link Folder"
+        panel.message = "Choose a folder of models to use in place, such as ComfyUI\u{2019}s models folder. Nothing is copied."
+        if panel.runModal() == .OK, let url = panel.url {
+            Task { await appState.linkedFolders.add(url) }
         }
     }
 }

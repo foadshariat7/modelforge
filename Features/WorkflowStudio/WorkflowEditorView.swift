@@ -172,7 +172,7 @@ struct WorkflowEditorView: View {
 
     /// The recommended values of the model feeding a generation node (shown for unchanged settings).
     private func recommendedValues(_ node: WorkflowNode) -> [String: Double] {
-        guard WorkflowRequestBuilder.generationTypes.contains(node.type),
+        guard WorkflowRequestBuilder.generationTypes.contains(node.type) || node.type == ImageNodes.sample,
               let spec = runs.spec(for: node.id, in: editor.document) else { return [:] }
         return WorkflowRequestBuilder.recommended(type: node.type, model: spec.model)
     }
@@ -350,12 +350,15 @@ struct WorkflowEditorView: View {
 
     private var modelOptions: [WorkflowModelOption] {
         appState.library.models.compactMap(RunnableModel.init).map { model in
-            let support: BackendSupport = model.isLoRA ? .supported : appState.imageBackend.support(for: model)
-            let estimate = model.isLoRA ? nil : MemoryEstimator.estimate(
+            let profile = model.profile
+            let addOn = model.isLoRA || profile.category.isAddOn
+            let support: BackendSupport = addOn ? .supported : appState.imageBackend.support(for: model)
+            let estimate = addOn ? nil : MemoryEstimator.estimate(
                 variant: model.variant, architecture: model.architecture, mediaKind: model.mediaKind,
                 settings: .defaults(for: model.architecture, mediaKind: model.mediaKind, modelName: model.name))
             return WorkflowModelOption(id: model.id, name: model.name, mediaKind: model.mediaKind, architecture: model.architecture,
-                                       isLoRA: model.isLoRA, support: support, estimate: estimate)
+                                       isLoRA: model.isLoRA, support: support, estimate: estimate, category: profile.category,
+                                       baseArchitecture: model.isLoRA ? model.loraBase : profile.baseArchitecture, summary: profile.summary)
         }
     }
 }

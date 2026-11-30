@@ -73,6 +73,8 @@ nonisolated struct ParameterDefinition: Codable, Equatable, Sendable {
         /// An installed model of this media kind (and LoRAs when `lora` is true).
         case model(media: MediaKind?, lora: Bool)
         case seed
+        /// An installed add-on of this category, such as a VAE or an embedding (Phase 5).
+        case component(ModelCategory)
     }
 
     var id: String
@@ -160,5 +162,5 @@ nonisolated struct NodeRegistry: Sendable {
     }
 
     /// The registry with every built-in node.
-    static let builtIn = NodeRegistry(BuiltInNodes.all)
+    static let builtIn = NodeRegistry(BuiltInNodes.all + ImageNodes.all)
 }

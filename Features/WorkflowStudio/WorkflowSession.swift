@@ -79,6 +79,14 @@ final class WorkflowSession {
         editor.markDirtyForRecovery()
     }
 
+    /// Opens a workflow made elsewhere (Open as Workflow) as a new, unsaved document.
+    func openNew(_ document: WorkflowDocument) {
+        close()
+        let editor = WorkflowEditorModel(document: document)
+        attach(editor)
+        editor.markDirtyForRecovery()
+    }
+
     func discardRecovery(_ document: WorkflowDocument) {
         store.discardAutosave(document.id)
         recoverable.removeAll { $0.id == document.id }
